@@ -34,10 +34,10 @@ v3 内部有多种二进制布局，由文本头里的 `<format>` 决定：
 | `<format>` | 布局 | 状态 |
 |---|---|---|
 | `< 4` | legacyV1 | ✅ 已实现 |
-| `4 – 15` | legacyV15 | ❌ 未实现（抛出明确异常） |
-| `> 15` | modern | ❌ 未实现（抛出明确异常） |
+| `4 – 15` | legacyV15 | ✅ 已实现 |
+| `> 15` | modern | ✅ 已实现 |
 
-未实现的布局会抛出清晰的「未实现」异常并被记录到日志，**不会**产生错乱的模型数据。
+三种布局均已实现，并且都用真实模型文件验证过。
 
 ### 二、v3 格式与解密链路（维护参考）
 
@@ -123,20 +123,31 @@ io.airlift:aircompressor:0.27   // 纯 Java Zstandard 解码器，Apache-2.0，�
 - 新增 `com.fox.ysmu.ysm` 包：
   `YsmCityHash64`、`YsmXChaCha20`、`YsmMt19937_64`、`YsmZstd`、`YsmZstdCodec`、
   `YsmV3Crypto`、`YsmByteReader`、`YsmV3Parser`
+- v3 的**三种二进制布局全部实现**：legacyV1（`<format> < 4`）、legacyV15（`4–15`）、modern（`> 15`），
+  含动画控制器、声音、函数、语言、载具/投掷物子模型、GUI 背景与头像等区块
 - `YesModelUtils.input()` 增加 v3 识别与分发（v1/v2 行为不变）
 - 17 个 geckolib POJO：Jackson → Gson
 - `gradle/scripts/dependencies.gradle`：移除 jackson-databind，新增 aircompressor
 
 ### 八、验证情况
 
-- 使用真实 v3 模型（`<crypto> 3`、`<format> 1`、182,621 字节）完成端到端解密：
-  文件完整性校验通过 → 解密 → 解压 → 解析；
-- 解出的 `info.json`（名称/作者/协议/免费标记）与文件头中的自述信息完全一致；
-- 解出的几何体声明的贴图尺寸与实际产出的 PNG 尺寸一致；
-- 通过 mod 自身的 `Converter.fromJsonString()` 解析产出的 `main.json` / `arm.json`，
-  并完成序列化往返；
-- 在**游戏实际使用的 Java 8 运行时**（1.8.0_51）上运行验证通过，jar 内全部 483 个 class
-  均为 class major 52。
+在 **149 个真实模型文件**（来自两个模型目录）上做了全量扫描：
+
+| `<format>` | 布局 | 样本数 | 结果 |
+|---|---|---|---|
+| 1 | legacyV1 | 10 | ✅ 全部成功 |
+| 4 / 9 / 15 | legacyV15 | 82 | ✅ 全部成功 |
+| 26 / 28 / 31 | modern | 51 | ✅ 全部成功 |
+| — | 旧版 v1/v2（非 v3） | 6 | ✅ 被正确拒绝，交由旧路径处理 |
+
+具体验证手段：
+
+- **全量解码**：143 个 v3 文件全部成功，每个都产出 `main.json` + `arm.json`，且产出的 JSON 全部可被解析；
+- **元数据交叉校验（独立证据）**：文件头里有**明文**自述信息，解出的 `ysm.json` 里有**解密后二进制**中的同一信息，两者在 name / license / free 上完全一致（覆盖 format 4/15/26/28/31）；
+- **走 mod 自身代码路径**：用 mod 的 `Converter.fromJsonString()` 解析产出的 `main.json`，各 format 样本（骨骼 100–1175 根）全部通过并完成序列化往返；
+- **Java 8 实测**：在**游戏实际使用的 Java 8 运行时**（1.8.0_51）上，仅用「新 jar + gson 2.8.0」跑通以上全部验证；jar 内 483 个 class 均为 class major 52。
+
+旧的 v1/v2 文件会抛出明确的「不是 v3 文件」异常，并由 `YesModelUtils` 的原有分支处理，行为不变。
 
 ### 九、许可与致谢
 
@@ -174,11 +185,10 @@ Inside v3 there are several binary layouts, selected by `<format>` in the text h
 | `<format>` | Layout | Status |
 |---|---|---|
 | `< 4` | legacyV1 | ✅ Implemented |
-| `4 – 15` | legacyV15 | ❌ Not implemented (throws a clear exception) |
-| `> 15` | modern | ❌ Not implemented (throws a clear exception) |
+| `4 – 15` | legacyV15 | ✅ Implemented |
+| `> 15` | modern | ✅ Implemented |
 
-Unimplemented layouts raise an explicit "not implemented" exception and are written to the log.
-They **never** produce garbled model data.
+All three layouts are implemented, and each was verified against real model files.
 
 ### 2. The v3 format and its decryption chain (maintainer notes)
 
@@ -274,20 +284,39 @@ io.airlift:aircompressor:0.27   // pure-Java Zstandard decoder, Apache-2.0, no n
 - New `com.fox.ysmu.ysm` package:
   `YsmCityHash64`, `YsmXChaCha20`, `YsmMt19937_64`, `YsmZstd`, `YsmZstdCodec`,
   `YsmV3Crypto`, `YsmByteReader`, `YsmV3Parser`
+- **All three v3 binary layouts implemented**: legacyV1 (`<format> < 4`), legacyV15 (`4–15`) and
+  modern (`> 15`), including animation controllers, sounds, functions, languages,
+  vehicle/projectile sub-models, GUI backgrounds and avatars
 - `YesModelUtils.input()` now detects and dispatches v3 files (v1/v2 behaviour unchanged)
 - 17 geckolib POJOs: Jackson → Gson
 - `gradle/scripts/dependencies.gradle`: removed jackson-databind, added aircompressor
 
 ### 8. Verification
 
-- End-to-end decryption of a real v3 model (`<crypto> 3`, `<format> 1`, 182,621 bytes):
-  integrity check → decryption → decompression → parsing;
-- The decoded `info.json` (name / authors / license / free flag) matches the model's own header text;
-- The texture dimensions declared by the decoded geometry match the PNG that was actually produced;
-- The produced `main.json` / `arm.json` parse through the mod's own `Converter.fromJsonString()`
-  and survive a serialization round-trip;
-- Verified on the **exact Java 8 runtime the game uses** (1.8.0_51); all 483 classes in the jar are
-  class major 52.
+A full sweep was run over **149 real model files** from two model directories:
+
+| `<format>` | Layout | Files | Result |
+|---|---|---|---|
+| 1 | legacyV1 | 10 | ✅ all decoded |
+| 4 / 9 / 15 | legacyV15 | 82 | ✅ all decoded |
+| 26 / 28 / 31 | modern | 51 | ✅ all decoded |
+| — | legacy v1/v2 (not v3) | 6 | ✅ correctly rejected, left to the legacy path |
+
+What was checked:
+
+- **Bulk decode**: all 143 v3 files succeeded, each producing `main.json` + `arm.json`, with every
+  emitted JSON parsing cleanly;
+- **Metadata cross-check (independent evidence)**: the v3 header carries the package metadata in
+  **plain text**, while the decoded `ysm.json` carries the same metadata from the **encrypted
+  binary body**; the two agree on name / license / free (covering formats 4/15/26/28/31);
+- **Through the mod's own code path**: the produced `main.json` parses via the mod's
+  `Converter.fromJsonString()` and survives a round-trip for every format sampled (100–1175 bones);
+- **On Java 8**: all of the above ran on the **exact Java 8 runtime the game uses** (1.8.0_51) with
+  nothing but the new jar + gson 2.8.0 on the classpath; all 483 classes in the jar are class
+  major 52.
+
+Legacy v1/v2 files raise an explicit "not a v3 file" error and are handled by the pre-existing
+`YesModelUtils` branch, unchanged.
 
 ### 9. License and credits
 

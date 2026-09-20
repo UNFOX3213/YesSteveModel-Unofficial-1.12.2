@@ -176,11 +176,9 @@ public final class YsmV3Parser {
         if (format < 4) {
             deserializeLegacyV1(r);
         } else if (format <= 15) {
-            throw new IOException("YSGP v3 <format> " + format
-                    + " uses the legacyV15 layout, which this port does not implement yet");
+            deserializeLegacyV15(r);
         } else {
-            throw new IOException("YSGP v3 <format> " + format
-                    + " uses the modern layout, which this port does not implement yet");
+            deserializeModern(r);
         }
     }
 
@@ -281,6 +279,699 @@ public final class YsmV3Parser {
             return textureName;
         }
         return textureName + ".png";
+    }
+
+    // ------------------------------------------------------------------ legacyV15 layout (format 4..15)
+
+    private void deserializeLegacyV15(YsmByteReader r) throws IOException {
+        long skip = r.readVarint();
+        r.offset += (int) skip;
+
+        long modelCount = r.readVarint();
+        for (long i = 0; i < modelCount; i++) {
+            long modelId = r.readVarint();
+            r.readVarint(); // unknown
+            byte[] model = parseModels(r);
+            outputs.put(modelName(modelId) + MODEL_EXT, model);
+        }
+
+        long animCount = r.readVarint();
+        for (long i = 0; i < animCount; i++) {
+            long animId = r.readVarint();
+            r.readVarint(); // unknown
+            byte[] anim = parseAnimations(r);
+            outputs.put(animationNameV15(animId) + ANIM_EXT, anim);
+        }
+
+        if (format > 9) {
+            long controllerCount = r.readVarint();
+            for (long i = 0; i < controllerCount; i++) {
+                String controllerName;
+                if (format <= 15) {
+                    controllerName = "controller";
+                    r.readVarint();
+                } else {
+                    controllerName = r.readString();
+                    r.readString(); // hash
+                }
+                outputs.put(controllerName + ".json", parseAnimationControllers(r));
+            }
+
+            long controllerTable = r.readVarint();
+            for (long i = 0; i < controllerTable; i++) {
+                r.readString();
+                r.readString();
+            }
+        }
+
+        long textureCount = r.readVarint();
+        for (long i = 0; i < textureCount; i++) {
+            String textureName = r.readString();
+            if ("/ARROW\\".equals(textureName)) {
+                textureName = "arrow";
+            }
+            // legacyV15 stores raw RGBA and expects the reader to encode a PNG.
+            byte[] rgba = r.readByteSequence();
+            int width = (int) r.readVarint();
+            int height = (int) r.readVarint();
+            outputs.put(pngName(textureName), encodeRgbaToPng(rgba, width, height));
+
+            long subTextureCount = r.readVarint();
+            for (long j = 0; j < subTextureCount; j++) {
+                int specularType = (int) r.readVarint();
+                byte[] subRgba = r.readByteSequence();
+                int subWidth = (int) r.readVarint();
+                int subHeight = (int) r.readVarint();
+                outputs.put(pngName(textureName + specularSuffix(specularType)),
+                        encodeRgbaToPng(subRgba, subWidth, subHeight));
+            }
+        }
+
+        if (format > 9) {
+            parseSoundFiles(r);
+            long soundTable = r.readVarint();
+            for (long i = 0; i < soundTable; i++) {
+                r.readString();
+                r.readString();
+            }
+        }
+
+        long extraTextureCount = r.readVarint();
+        for (long i = 0; i < extraTextureCount; i++) {
+            String textureName = r.readString();
+            byte[] rgba = r.readByteSequence();
+            int width = (int) r.readVarint();
+            int height = (int) r.readVarint();
+            outputs.put("avatar/" + pngName(textureName), encodeRgbaToPng(rgba, width, height));
+        }
+
+        long modelTable = r.readVarint();
+        for (long i = 0; i < modelTable; i++) {
+            r.readVarint();
+            r.readString();
+        }
+
+        long animTable = r.readVarint();
+        for (long i = 0; i < animTable; i++) {
+            r.readVarint();
+            r.readString();
+        }
+
+        long textureTable = r.readVarint();
+        for (long i = 0; i < textureTable; i++) {
+            r.readString();
+            r.readString();
+            long subTextureCount = r.readVarint();
+            for (long j = 0; j < subTextureCount; j++) {
+                r.readVarint();
+                r.readString();
+            }
+        }
+
+        parseYsmJson(r);
+    }
+
+    private static String specularSuffix(int specularType) {
+        if (specularType == 1) {
+            return "_normal";
+        }
+        if (specularType == 2) {
+            return "_specular";
+        }
+        return "_special";
+    }
+
+    /** Animation id -> name for the legacyV15 / modern layouts (differs from legacyV1 for 11/13). */
+    private static String animationNameV15(long id) throws IOException {
+        switch ((int) id) {
+            case 1: return "main";
+            case 2: return "arm";
+            case 3: return "extra";
+            case 4: return "tac";
+            case 5: return "arrow";
+            case 6: return "carryon";
+            case 7: return "parcool";
+            case 8: return "swem";
+            case 9: return "slashblade";
+            case 10: return "tlm";
+            case 11: return "fp_arm";
+            case 12: return "immersive_melodies";
+            case 13: return "irons_spell_books";
+            default: throw new IOException("Unknown legacyV15 animation id: " + id);
+        }
+    }
+
+    // ------------------------------------------------------------------ modern layout (format > 15)
+
+    private void deserializeModern(YsmByteReader r) throws IOException {
+        parseSoundFiles(r);
+        parseFunctionFiles(r);
+        parseLanguageFiles(r);
+
+        if (format < 26) {
+            long subEntityCount = r.readVarint();
+            for (long i = 0; i < subEntityCount; i++) {
+                parseSubEntity(r, "SubEntity", i);
+            }
+            r.readVarint(); // footer flag
+        } else {
+            long vehicles = r.readVarint();
+            for (long i = 0; i < vehicles; i++) {
+                parseSubEntity(r, "vehicle", i);
+            }
+            long projectiles = r.readVarint();
+            for (long i = 0; i < projectiles; i++) {
+                parseSubEntity(r, "projectiles", i);
+            }
+        }
+
+        r.expectVarint(1, "modern section marker");
+
+        long animCount = r.readVarint();
+        for (long i = 0; i < animCount; i++) {
+            long animId = r.readVarint();
+            byte[] anim = parseAnimations(r);
+            outputs.put(animationNameV15(animId) + ANIM_EXT, anim);
+        }
+
+        long controllerCount = r.readVarint();
+        for (long i = 0; i < controllerCount; i++) {
+            String controllerName;
+            if (format <= 15) {
+                controllerName = "controller";
+                r.readVarint();
+            } else {
+                controllerName = r.readString();
+                r.readString(); // hash
+            }
+            outputs.put(controllerName + ".json", parseAnimationControllers(r));
+        }
+
+        parseTextureFiles(r);
+
+        long modelCount = r.readVarint();
+        for (long i = 0; i < modelCount; i++) {
+            long modelId = r.readVarint();
+            byte[] model = parseModels(r);
+            if (modelId == 1) {
+                outputs.put("main" + MODEL_EXT, model);
+            } else if (modelId == 2) {
+                outputs.put("arm" + MODEL_EXT, model);
+            } else {
+                throw new IOException("Unknown modern model id: " + modelId);
+            }
+        }
+
+        parseYsmJson(r);
+    }
+
+    /**
+     * One vehicle / projectile / sub-entity block. Format 26 keeps the name in the header, later
+     * formats store it in a footer loop that may hold several names sharing one model.
+     */
+    private void parseSubEntity(YsmByteReader r, String categoryName, long index) throws IOException {
+        String subModuleName = "";
+        if (format <= 26) {
+            subModuleName = r.readString();
+        }
+
+        byte[] anim = null;
+        if (r.readVarint() != 0) {
+            anim = parseAnimations(r);
+        }
+
+        byte[] controller = null;
+        boolean hasController = r.readVarint() != 0;
+        if (hasController) {
+            r.readString(); // controller hash
+            controller = parseAnimationControllers(r);
+        }
+
+        byte[] basicTexture = parseSpecialImage(r);
+        r.readVarint(); // uv width
+        r.readVarint(); // uv height
+        r.readVarint(); // uv image format
+        r.readVarint(); // uv unknown (usually 1)
+
+        java.util.List<String> subSuffixes = new ArrayList<>();
+        java.util.List<byte[]> subTextures = new ArrayList<>();
+        long subTextureCount = r.readVarint();
+        for (long i = 0; i < subTextureCount; i++) {
+            int specularType = (int) r.readVarint();
+            byte[] subTexture = parseSpecialImage(r);
+            subSuffixes.add(specularType == 1 ? "normal" : "specular");
+            subTextures.add(subTexture);
+            r.readVarint(); // width
+            r.readVarint(); // height
+            r.readVarint(); // image format
+            r.readVarint(); // unknown
+        }
+
+        byte[] model = parseModels(r);
+
+        if (format > 26) {
+            long subModels = r.readVarint();
+            for (long j = 0; j < subModels; j++) {
+                storeSubEntity(r.readString(), categoryName, model, basicTexture, subSuffixes, subTextures,
+                        anim, hasController, controller);
+            }
+            return;
+        }
+
+        storeSubEntity(subModuleName, categoryName, model, basicTexture, subSuffixes, subTextures,
+                anim, hasController, controller);
+    }
+
+    private void storeSubEntity(String rawName, String categoryName, byte[] model, byte[] basicTexture,
+                                java.util.List<String> subSuffixes, java.util.List<byte[]> subTextures,
+                                byte[] anim, boolean hasController, byte[] controller) {
+        String name = rawName;
+        int colon = name.indexOf("minecraft:");
+        if (colon >= 0) {
+            name = name.substring(name.indexOf(':') + 1);
+        }
+
+        outputs.put(name + MODEL_EXT, model);
+        for (int i = 0; i < subSuffixes.size(); i++) {
+            outputs.put(pngName(name + "_" + subSuffixes.get(i)), subTextures.get(i));
+        }
+        outputs.put(pngName(name), basicTexture);
+        if (anim != null) {
+            outputs.put(categoryName + "/" + name + ANIM_EXT, anim);
+        }
+        if (hasController && controller != null) {
+            outputs.put(categoryName + "/" + name + ".json", controller);
+        }
+    }
+
+    // ------------------------------------------------------------------ shared block readers
+
+    private void parseSoundFiles(YsmByteReader r) throws IOException {
+        long count = r.readVarint();
+        for (long i = 0; i < count; i++) {
+            String name = r.readString();
+            if (format > 15) {
+                r.readString(); // hash
+            }
+            byte[] data = r.readByteSequence();
+            outputs.put(name.endsWith(".ogg") ? name : name + ".ogg", data);
+        }
+    }
+
+    private void parseFunctionFiles(YsmByteReader r) throws IOException {
+        long count = r.readVarint();
+        for (long i = 0; i < count; i++) {
+            String name = r.readString();
+            r.readString(); // hash
+            byte[] data = r.readByteSequence();
+            outputs.put(name.endsWith(".molang") ? name : name + ".molang", data);
+        }
+    }
+
+    private void parseLanguageFiles(YsmByteReader r) throws IOException {
+        long count = r.readVarint();
+        for (long i = 0; i < count; i++) {
+            String name = r.readString();
+            r.readString(); // hash
+
+            JsonObject nodes = new JsonObject();
+            long nodeCount = r.readVarint();
+            for (long j = 0; j < nodeCount; j++) {
+                String key = r.readString();
+                nodes.addProperty(key, r.readString());
+            }
+            outputs.put(name.endsWith(".json") ? name : name + ".json",
+                    nodes.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+    }
+
+    /** Reads a state-machine animation controller and rebuilds the Bedrock-style JSON. */
+    private byte[] parseAnimationControllers(YsmByteReader r) throws IOException {
+        JsonObject controllers = new JsonObject();
+
+        long controllerCount = r.readVarint();
+        for (long c = 0; c < controllerCount; c++) {
+            String controllerName = r.readString();
+            JsonObject controllerData = new JsonObject();
+
+            String initialState = r.readString();
+            if (!initialState.isEmpty()) {
+                controllerData.addProperty("initial_state", initialState);
+            }
+
+            JsonObject states = new JsonObject();
+            long stateCount = r.readVarint();
+            for (long i = 0; i < stateCount; i++) {
+                String stateName = r.readString();
+                JsonObject state = new JsonObject();
+
+                long animSize = r.readVarint();
+                if (animSize > 0) {
+                    JsonArray animArray = new JsonArray();
+                    for (long j = 0; j < animSize; j++) {
+                        String ak = r.readString();
+                        String av = r.readString();
+                        if (av.isEmpty()) {
+                            animArray.add(ak);
+                        } else {
+                            JsonObject item = new JsonObject();
+                            item.addProperty(ak, av);
+                            animArray.add(item);
+                        }
+                    }
+                    state.add("animations", animArray);
+                }
+
+                long transitionSize = r.readVarint();
+                if (transitionSize > 0) {
+                    JsonArray transitions = new JsonArray();
+                    for (long j = 0; j < transitionSize; j++) {
+                        String tk = r.readString();
+                        String tv = r.readString();
+                        JsonObject item = new JsonObject();
+                        item.addProperty(tk, tv);
+                        transitions.add(item);
+                    }
+                    state.add("transitions", transitions);
+                }
+
+                long onEntryCount = r.readVarint();
+                if (onEntryCount > 0) {
+                    JsonArray onEntry = new JsonArray();
+                    for (long j = 0; j < onEntryCount; j++) {
+                        onEntry.add(r.readString());
+                    }
+                    state.add("on_entry", onEntry);
+                }
+
+                long onExitCount = r.readVarint();
+                if (onExitCount > 0) {
+                    JsonArray onExit = new JsonArray();
+                    for (long j = 0; j < onExitCount; j++) {
+                        onExit.add(r.readString());
+                    }
+                    state.add("on_exit", onExit);
+                }
+
+                if (r.readVarint() != 0) {
+                    state.addProperty("blend_transition", r.readFloat());
+                } else {
+                    long blendCount = r.readVarint();
+                    if (blendCount > 0) {
+                        JsonObject blends = new JsonObject();
+                        for (long j = 0; j < blendCount; j++) {
+                            // JSON object keys are strings, so the float key is stringified the same
+                            // way the reference implementation does (std::to_string).
+                            float key = r.readFloat();
+                            float value = r.readFloat();
+                            blends.addProperty(defaultFloat(key), value);
+                        }
+                        state.add("blend_transitions", blends);
+                    }
+                }
+
+                if (r.readVarint() != 0) {
+                    state.addProperty("blend_via_shortest_path", true);
+                }
+
+                // Absent in format 26, present from 28 onwards.
+                if (format > 26) {
+                    long soundCount = r.readVarint();
+                    if (soundCount > 0) {
+                        JsonArray soundEffects = new JsonArray();
+                        for (long j = 0; j < soundCount; j++) {
+                            JsonObject item = new JsonObject();
+                            item.addProperty("effect", r.readString());
+                            soundEffects.add(item);
+                        }
+                        state.add("sound_effects", soundEffects);
+                    }
+                }
+
+                states.add(stateName, state);
+            }
+
+            controllerData.add("states", states);
+            controllers.add(controllerName, controllerData);
+        }
+
+        JsonObject root = new JsonObject();
+        root.addProperty("format_version", "1.19.0");
+        root.add("animation_controllers", controllers);
+        return root.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    /** Modern-layout texture table: the payload is already an encoded image, so it passes through. */
+    private void parseTextureFiles(YsmByteReader r) throws IOException {
+        long count = r.readVarint();
+        for (long i = 0; i < count; i++) {
+            String name = r.readString();
+            r.readString(); // hash
+            byte[] imageData = r.readByteSequence();
+            r.readVarint(); // width
+            r.readVarint(); // height
+            r.readVarint(); // image format
+            r.readVarint(); // unknown flag
+
+            long subTextureCount = r.readVarint();
+            for (long j = 0; j < subTextureCount; j++) {
+                int specularType = (int) r.readVarint();
+                byte[] subImage = parseSpecialImage(r);
+                outputs.put(pngName(name + specularSuffix(specularType)), subImage);
+                r.readVarint(); // width
+                r.readVarint(); // height
+                r.readVarint(); // image format
+                r.readVarint(); // unknown flag
+            }
+
+            outputs.put(pngName(name), imageData);
+        }
+    }
+
+    private byte[] parseSpecialImage(YsmByteReader r) throws IOException {
+        r.readString(); // hash
+        return r.readByteSequence();
+    }
+
+    // ------------------------------------------------------------------ package metadata (ysm.json)
+
+    /**
+     * Reads the trailing model-package metadata. The decoded {@code ysm.json} is exposed for
+     * reference; the mod itself only consumes the model/animation/texture entries.
+     */
+    private void parseYsmJson(YsmByteReader r) throws IOException {
+        r.readString(); // package sha256
+
+        long isNewVersion = r.readVarint();
+        if (isNewVersion == 0) {
+            return;
+        }
+
+        if (format <= 15) {
+            r.readVarint();
+        }
+
+        JsonObject metadata = new JsonObject();
+        metadata.addProperty("name", r.readString());
+        metadata.addProperty("tips", r.readString());
+
+        JsonObject license = new JsonObject();
+        license.addProperty("type", r.readString());
+        license.addProperty("desc", r.readString());
+        metadata.add("license", license);
+
+        long authorCount = r.readVarint();
+        if (authorCount > 0) {
+            JsonArray authors = new JsonArray();
+            for (long i = 0; i < authorCount; i++) {
+                JsonObject author = new JsonObject();
+                String authorName = r.readString();
+                author.addProperty("name", authorName);
+                author.addProperty("role", r.readString());
+
+                long contactCount = r.readVarint();
+                if (contactCount > 0) {
+                    JsonObject contacts = new JsonObject();
+                    for (long j = 0; j < contactCount; j++) {
+                        contacts.addProperty(r.readString(), r.readString());
+                    }
+                    author.add("contact", contacts);
+                }
+                author.addProperty("comment", r.readString());
+                author.addProperty("avatar", "avatar/" + sanitizeFileName(authorName + ".png"));
+                authors.add(author);
+            }
+            metadata.add("authors", authors);
+        }
+
+        long linkCount = r.readVarint();
+        if (linkCount > 0) {
+            JsonObject links = new JsonObject();
+            for (long i = 0; i < linkCount; i++) {
+                links.addProperty(r.readString(), r.readString());
+            }
+            metadata.add("link", links);
+        }
+
+        JsonObject properties = new JsonObject();
+        properties.addProperty("width_scale", r.readFloat());
+        properties.addProperty("height_scale", r.readFloat());
+
+        long extraAnimations = r.readVarint();
+        if (extraAnimations > 0) {
+            JsonObject extra = new JsonObject();
+            for (long i = 0; i < extraAnimations; i++) {
+                extra.addProperty(r.readString(), r.readString());
+            }
+            properties.add("extra_animation", extra);
+        }
+
+        if (format > 9) {
+            long buttonCount = r.readVarint();
+            if (buttonCount > 0) {
+                JsonArray buttons = new JsonArray();
+                for (long i = 0; i < buttonCount; i++) {
+                    JsonObject button = new JsonObject();
+                    button.addProperty("id", r.readString());
+                    button.addProperty("name", r.readString());
+                    r.expectVarint(0, "extra_animation_buttons flag");
+
+                    long formCount = r.readVarint();
+                    if (formCount > 0) {
+                        JsonArray forms = new JsonArray();
+                        for (long j = 0; j < formCount; j++) {
+                            JsonObject form = new JsonObject();
+                            String type = r.readString();
+                            form.addProperty("type", type);
+                            form.addProperty("title", r.readString());
+                            form.addProperty("description", r.readString());
+                            form.addProperty("value", r.readString());
+
+                            float step = r.readFloat();
+                            float min = r.readFloat();
+                            float max = r.readFloat();
+                            if ("range".equals(type)) {
+                                form.addProperty("step", step);
+                                form.addProperty("min", min);
+                                form.addProperty("max", max);
+                            }
+
+                            long labelCount = r.readVarint();
+                            if (labelCount > 0) {
+                                JsonObject labels = new JsonObject();
+                                for (long k = 0; k < labelCount; k++) {
+                                    labels.addProperty(r.readString(), r.readString());
+                                }
+                                form.add("labels", labels);
+                            }
+                            forms.add(form);
+                        }
+                        button.add("config_forms", forms);
+                    }
+                    buttons.add(button);
+                }
+                properties.add("extra_animation_buttons", buttons);
+            }
+
+            long classifyCount = r.readVarint();
+            JsonArray classify = new JsonArray();
+            for (long i = 0; i < classifyCount; i++) {
+                JsonObject entry = new JsonObject();
+                entry.addProperty("id", r.readString());
+                long extras = r.readVarint();
+                JsonObject extra = new JsonObject();
+                for (long j = 0; j < extras; j++) {
+                    extra.addProperty(r.readString(), r.readString());
+                }
+                entry.add("extra_animation", extra);
+                classify.add(entry);
+            }
+            properties.add("extra_animation_classify", classify);
+        }
+
+        String defaultTexture = r.readString();
+        if (!defaultTexture.isEmpty()) {
+            properties.addProperty("default_texture", defaultTexture);
+        }
+        String previewAnimation = r.readString();
+        if (!previewAnimation.isEmpty()) {
+            properties.addProperty("preview_animation", previewAnimation);
+        }
+
+        properties.addProperty("free", r.readVarint() != 0);
+        if (format > 4) {
+            properties.addProperty("render_layers_first", r.readVarint() != 0);
+        }
+        if (format >= 15) {
+            properties.addProperty("all_cutout", r.readVarint() != 0);
+            properties.addProperty("disable_preview_rotation", r.readVarint() != 0);
+        }
+
+        String guiForeground = "";
+        String guiBackground = "";
+        if (format > 15) {
+            properties.addProperty("gui_no_lighting", r.readVarint() != 0);
+            if (format >= 32) {
+                properties.addProperty("merge_multiline_expr", r.readVarint() != 0);
+            }
+            guiForeground = r.readString();
+            if (!guiForeground.isEmpty()) {
+                properties.addProperty("gui_foreground", guiForeground);
+            }
+            guiBackground = r.readString();
+            if (!guiBackground.isEmpty()) {
+                properties.addProperty("gui_background", guiBackground);
+            }
+
+            long avatarCount = r.readVarint();
+            for (long i = 0; i < avatarCount; i++) {
+                String avatarName = r.readString();
+                outputs.put("avatar/" + pngName(avatarName), r.readByteSequence());
+                r.readVarint(); // width
+                r.readVarint(); // height
+                r.readVarint(); // image format
+                r.readVarint(); // unknown flag
+            }
+        }
+
+        JsonObject root = new JsonObject();
+        root.addProperty("spec", 2);
+        root.add("metadata", metadata);
+        root.add("properties", properties);
+        outputs.put("ysm.json", root.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        if (format <= 15) {
+            return;
+        }
+
+        // Some packages only carry the GUI background blobs when a path was declared above.
+        if (!guiForeground.isEmpty() || !guiBackground.isEmpty()) {
+            long backgroundCount = r.readVarint();
+            for (long i = 0; i < backgroundCount; i++) {
+                String name = r.readString();
+                byte[] data = r.readByteSequence();
+                outputs.put(pngName(name), data);
+                r.readVarint(); // width
+                r.readVarint(); // height
+                r.readVarint(); // image format
+                r.readVarint(); // unknown flag
+            }
+        }
+    }
+
+    private static String sanitizeFileName(String filename) {
+        String invalid = "\\/:*?\"<>|";
+        StringBuilder sb = new StringBuilder(filename.length());
+        for (int i = 0; i < filename.length(); i++) {
+            char c = filename.charAt(i);
+            sb.append(invalid.indexOf(c) >= 0 ? '_' : c);
+        }
+        int end = sb.length();
+        while (end > 0 && (sb.charAt(end - 1) == ' ' || sb.charAt(end - 1) == '.')) {
+            end--;
+        }
+        sb.setLength(end);
+        return sb.length() == 0 ? "unnamed_file" : sb.toString();
     }
 
     // ------------------------------------------------------------------ geometry
