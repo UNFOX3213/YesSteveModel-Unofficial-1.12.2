@@ -1,0 +1,1339 @@
+package com.fox.ysmu.ysm;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+
+/**
+ * Decoder for the <b>YSGP v3</b> ("new format") {@code .ysm} model container, ported from the
+ * author's {@code YSMParserV3} (plus the {@code legacyV1} binary layout used by {@code <format> 1}).
+ *
+ * <h2>Container layout</h2>
+ * <pre>
+ *   [0 .. headerLen)              UTF-8 text header, starts with BOM + "YSGP"
+ *   [headerLen]                   0x00 terminator
+ *   [headerLen+1 .. +5)           crypto version, LE32, must be 3
+ *   [.. size-64)                  encrypted payload
+ *   [size-64 .. size-32)          key   (32 bytes)
+ *   [size-32 .. size-8)           iv    (24 bytes)
+ *   [size-8  .. size)             CityHash64WithSeed(file[0..size-8]) (LE64)
+ * </pre>
+ * The payload is unwrapped with modified XChaCha20 (keyed per block from a CityHash) followed by an
+ * MT19937-64 keystream XOR, then decompressed from a modified Zstandard frame.
+ *
+ * <h2>Scope</h2>
+ * The {@code legacyV1} payload layout ({@code format < 4}) is implemented. The {@code legacyV15}
+ * (4..15) and {@code modern} (&gt;15) layouts share this container and crypto but use a different
+ * binary body; they are reported as unsupported rather than mis-parsed.
+ */
+public final class YsmV3Parser {
+
+    private static final float DEG = (float) (180.0 / Math.PI);
+
+    private static final int KEY_SIZE = 32;
+    private static final int IV_SIZE = 24;
+    private static final int TAIL_SIZE = KEY_SIZE + IV_SIZE + 8;
+
+    private static final String MODEL_EXT = ".json";
+    private static final String ANIM_EXT = ".animation.json";
+
+    /** Mod-facing artifact name -> file bytes. */
+    private final Map<String, byte[]> outputs = new LinkedHashMap<>();
+
+    private final int format;
+
+    private YsmV3Parser(int format) {
+        this.format = format;
+    }
+
+    // ------------------------------------------------------------------ entry point
+
+    /**
+     * Decrypts and decodes a v3 {@code .ysm} file.
+     *
+     * @return a map of mod-facing file names ({@code main.json}, {@code arm.json},
+     *         {@code *.animation.json}, {@code *.png}, ...) to their decoded bytes
+     * @throws IOException if the file is not a well-formed v3 container
+     */
+    public static Map<String, byte[]> parse(byte[] fileData) throws IOException {
+        if (fileData.length < 8 + IV_SIZE + KEY_SIZE + 8) {
+            throw new IOException("YSM v3 file is too small: " + fileData.length + " bytes");
+        }
+        if (!(fileData[0] == (byte) 0xEF && fileData[1] == (byte) 0xBB && fileData[2] == (byte) 0xBF
+                && fileData[3] == 'Y' && fileData[4] == 'S' && fileData[5] == 'G' && fileData[6] == 'P')) {
+            throw new IOException("Not a YSM v3 file (missing UTF-8 BOM + YSGP magic)");
+        }
+
+        int headerLen = 0;
+        while (headerLen < fileData.length && fileData[headerLen] != 0) {
+            headerLen++;
+        }
+        if (headerLen >= fileData.length) {
+            throw new IOException("YSM v3 header is not NUL-terminated");
+        }
+
+        String headerText = new String(fileData, 0, headerLen, java.nio.charset.StandardCharsets.UTF_8);
+        int fmt = extractFormatFromHeader(headerText);
+
+        int payloadStart = headerLen + 1;
+        if (payloadStart + 4 > fileData.length - TAIL_SIZE) {
+            throw new IOException("YSM v3 payload is truncated");
+        }
+        int crypto = readLe32(fileData, payloadStart);
+        if (crypto != 3) {
+            throw new IOException("Unsupported YSM v3 crypto version: " + crypto);
+        }
+        payloadStart += 4;
+
+        int tailOffset = fileData.length - TAIL_SIZE;
+        byte[] key = Arrays.copyOfRange(fileData, tailOffset, tailOffset + KEY_SIZE);
+        byte[] iv = Arrays.copyOfRange(fileData, tailOffset + KEY_SIZE, tailOffset + KEY_SIZE + IV_SIZE);
+        long storedFileHash = readLe64(fileData, tailOffset + KEY_SIZE + IV_SIZE);
+
+        // The stored hash covers everything except its own 8 bytes, key and IV included.
+        long actualFileHash = YsmCityHash64.cityHash64WithSeed(
+                fileData, 0, fileData.length - 8, YsmV3Crypto.SEED_FILE_VERIFICATION);
+        if (actualFileHash != storedFileHash) {
+            throw new IOException(String.format(
+                    "YSM v3 integrity check failed: expected 0x%016X but computed 0x%016X",
+                    storedFileHash, actualFileHash));
+        }
+
+        int payloadLen = tailOffset - payloadStart;
+        byte[] chacha = YsmV3Crypto.modifiedChaChaDecrypt(
+                fileData, payloadStart, payloadLen, key, 0, iv, 0, YsmV3Crypto.SEED_RES_VERIFICATION);
+        byte[] xored = YsmV3Crypto.mt19937XorDecrypt(chacha, 0, chacha.length, key, 0, iv, 0);
+
+        // First two bytes are a nonce length (masked to 10 bits); the real payload follows it.
+        if (xored.length < 2) {
+            throw new IOException("YSM v3 decrypted payload is truncated");
+        }
+        int nonceLen = ((xored[0] & 0xFF) | ((xored[1] & 0xFF) << 8)) & 0x3FF;
+        if (2 + nonceLen > xored.length) {
+            throw new IOException("YSM v3 nonce length " + nonceLen + " exceeds payload");
+        }
+        byte[] compressed = Arrays.copyOfRange(xored, 2 + nonceLen, xored.length);
+
+        byte[] decompressed = YsmZstdCodec.decompressWashed(compressed);
+
+        YsmV3Parser parser = new YsmV3Parser(fmt);
+        parser.deserialize(decompressed);
+        return parser.outputs;
+    }
+
+    private static int extractFormatFromHeader(String headerData) throws IOException {
+        int pos = headerData.indexOf("<format>");
+        if (pos < 0) {
+            throw new IOException("YSM v3 header has no <format> entry");
+        }
+        pos += 8;
+        while (pos < headerData.length() && (headerData.charAt(pos) == ' ' || headerData.charAt(pos) == '\t')) {
+            pos++;
+        }
+        int end = pos;
+        while (end < headerData.length() && headerData.charAt(end) >= '0' && headerData.charAt(end) <= '9') {
+            end++;
+        }
+        if (end == pos) {
+            throw new IOException("YSM v3 <format> value is not numeric");
+        }
+        return Integer.parseInt(headerData.substring(pos, end));
+    }
+
+    private static int readLe32(byte[] b, int off) {
+        return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8) | ((b[off + 2] & 0xFF) << 16) | ((b[off + 3] & 0xFF) << 24);
+    }
+
+    private static long readLe64(byte[] b, int off) {
+        return (b[off] & 0xFFL)
+                | ((b[off + 1] & 0xFFL) << 8)
+                | ((b[off + 2] & 0xFFL) << 16)
+                | ((b[off + 3] & 0xFFL) << 24)
+                | ((b[off + 4] & 0xFFL) << 32)
+                | ((b[off + 5] & 0xFFL) << 40)
+                | ((b[off + 6] & 0xFFL) << 48)
+                | ((b[off + 7] & 0xFFL) << 56);
+    }
+
+    // ------------------------------------------------------------------ body dispatch
+
+    private void deserialize(byte[] data) throws IOException {
+        YsmByteReader r = new YsmByteReader(data);
+        int version = r.readInt() & 0xFFFFFFFF;
+        if (version != format) {
+            throw new IOException("YSM v3 declared <format> " + format + " but body says " + version);
+        }
+        if (format < 4) {
+            deserializeLegacyV1(r);
+        } else if (format <= 15) {
+            throw new IOException("YSGP v3 <format> " + format
+                    + " uses the legacyV15 layout, which this port does not implement yet");
+        } else {
+            throw new IOException("YSGP v3 <format> " + format
+                    + " uses the modern layout, which this port does not implement yet");
+        }
+    }
+
+    // ------------------------------------------------------------------ legacyV1 layout
+
+    private void deserializeLegacyV1(YsmByteReader r) throws IOException {
+        long skip = r.readVarint();
+        r.offset += (int) skip;
+
+        List<Long> modelIds = new ArrayList<>();
+        long modelCount = r.readVarint();
+        for (long i = 0; i < modelCount; i++) {
+            long modelId = r.readVarint();
+            modelIds.add(modelId);
+            r.expectVarint(1, "model section marker");
+            byte[] model = parseModels(r);
+            outputs.put(modelName(modelId) + MODEL_EXT, model);
+        }
+
+        List<Long> animIds = new ArrayList<>();
+        long animCount = r.readVarint();
+        for (long i = 0; i < animCount; i++) {
+            long animId = r.readVarint();
+            animIds.add(animId);
+            r.readVarint(); // unknown, not validated upstream either
+            byte[] anim = parseAnimations(r);
+            outputs.put(animationName(animId) + ANIM_EXT, anim);
+        }
+
+        long textureCount = r.readVarint();
+        for (long i = 0; i < textureCount; i++) {
+            String textureName = r.readString();
+            if ("/ARROW\\".equals(textureName)) {
+                textureName = "arrow";
+            }
+            if (format < 4) {
+                r.expectVarint(1, "texture marker");
+            }
+            byte[] rgba = r.readByteSequence();
+            int width = (int) r.readVarint();
+            int height = (int) r.readVarint();
+            outputs.put(pngName(textureName), encodeRgbaToPng(rgba, width, height));
+        }
+
+        // The trailing id->hash tables are consumed for completeness; the hash is only used to
+        // name files when exporting to a directory, which the mod does not need.
+        long modelTable = r.readVarint();
+        for (long i = 0; i < modelTable; i++) {
+            r.readVarint();
+            r.readString();
+        }
+        long animTable = r.readVarint();
+        for (long i = 0; i < animTable; i++) {
+            r.readVarint();
+            r.readString();
+        }
+        long textureTable = r.readVarint();
+        for (long i = 0; i < textureTable; i++) {
+            r.readString();
+            r.readString();
+        }
+    }
+
+    private static String modelName(long id) throws IOException {
+        if (id == 1) {
+            return "main";
+        }
+        if (id == 2) {
+            return "arm";
+        }
+        if (id == 3) {
+            return "arrow";
+        }
+        throw new IOException("Unknown legacyV1 model id: " + id);
+    }
+
+    private static String animationName(long id) throws IOException {
+        switch ((int) id) {
+            case 1: return "main";
+            case 2: return "arm";
+            case 3: return "extra";
+            case 4: return "tac";
+            case 5: return "arrow";
+            case 6: return "carryon";
+            case 7: return "parcool";
+            case 8: return "swem";
+            case 9: return "slashblade";
+            case 10: return "tlm";
+            case 11: return "fp.arm";
+            case 12: return "immersive_melodies";
+            case 13: return "iss";
+            default: throw new IOException("Unknown legacyV1 animation id: " + id);
+        }
+    }
+
+    private static String pngName(String textureName) {
+        if (textureName.length() >= 4 && textureName.regionMatches(true, textureName.length() - 4, ".png", 0, 4)) {
+            return textureName;
+        }
+        return textureName + ".png";
+    }
+
+    // ------------------------------------------------------------------ geometry
+
+    private byte[] parseModels(YsmByteReader r) throws IOException {
+        if (format > 15) {
+            r.readString(); // per-model sha256, unused by the mod
+        }
+
+        List<Bone> bones = new ArrayList<>();
+        long boneCount = r.readVarint();
+        for (long i = 0; i < boneCount; i++) {
+            Bone bone = new Bone();
+            bone.parent = r.readString();
+
+            long cubeCount = r.readVarint();
+            for (long j = 0; j < cubeCount; j++) {
+                Cube cube = new Cube();
+                long faceCount = r.readVarint();
+                for (long k = 0; k < faceCount; k++) {
+                    Face face = new Face();
+                    face.normal = r.readVector3D();
+                    for (int v = 0; v < 4; v++) {
+                        face.vertices[v] = new Vertex(r.readVector3D());
+                        face.vertices[v].u = r.readFloat();
+                        face.vertices[v].v = r.readFloat();
+                    }
+                    cube.faces.add(face);
+                }
+                r.readVarint();
+                r.readVarint();
+                r.readVarint();
+                bone.cubes.add(cube);
+            }
+
+            bone.name = r.readString();
+            r.expectVarint(0, "bone flag 1");
+            r.expectVarint(0, "bone flag 2");
+            r.expectVarint(0, "bone flag 3");
+            r.expectVarint(0, "bone flag 4");
+            r.readVarint(); // observed to be 1
+            bone.pivot = r.readVector3D();
+            bone.rotation = r.readVector3D();
+            bones.add(bone);
+        }
+
+        String identifier = r.readString();
+        // NOTE: the binary stores height *before* width; the upstream parser reads them in that
+        // order and then swaps them back when emitting JSON. Preserved verbatim.
+        float textureHeight = r.readFloat();
+        float textureWidth = r.readFloat();
+        float visibleBoundsHeight = r.readFloat();
+        float visibleBoundsWidth = r.readFloat();
+
+        int boundsOffsetSize = (int) r.readVarint();
+        float[] boundsOffset = new float[boundsOffsetSize];
+        for (int i = 0; i < boundsOffsetSize; i++) {
+            boundsOffset[i] = r.readFloat();
+        }
+
+        r.readFloat(); // scaleX, read but never emitted upstream
+        r.readFloat(); // scaleY, read but never emitted upstream
+
+        long hasInfoJson = r.readVarint();
+        if (hasInfoJson > 0) {
+            parseLegacyYsmInfo(r);
+        }
+        r.readVarint();
+        r.readVarint();
+        r.readVarint();
+
+        int texW = (int) textureWidth;
+        int texH = (int) textureHeight;
+
+        JsonObject description = new JsonObject();
+        description.addProperty("identifier", identifier);
+        description.addProperty("texture_width", cleanNumber(textureWidth));
+        description.addProperty("texture_height", cleanNumber(textureHeight));
+        description.addProperty("visible_bounds_width", cleanNumber(visibleBoundsWidth));
+        description.addProperty("visible_bounds_height", cleanNumber(visibleBoundsHeight));
+        JsonArray offsetArr = new JsonArray();
+        for (float v : boundsOffset) {
+            offsetArr.add(new JsonPrimitive(cleanNumber(v)));
+        }
+        description.add("visible_bounds_offset", offsetArr);
+
+        JsonArray bonesArr = new JsonArray();
+        for (Bone bone : bones) {
+            JsonObject b = new JsonObject();
+            b.addProperty("name", bone.name);
+            JsonArray pivot = new JsonArray();
+            pivot.add(new JsonPrimitive(cleanNumber(-bone.pivot[0])));
+            pivot.add(new JsonPrimitive(cleanNumber(bone.pivot[1])));
+            pivot.add(new JsonPrimitive(cleanNumber(bone.pivot[2])));
+            b.add("pivot", pivot);
+
+            if (bone.parent != null && !bone.parent.isEmpty()) {
+                b.addProperty("parent", bone.parent);
+            }
+
+            float rx = -bone.rotation[0] * DEG;
+            float ry = -bone.rotation[1] * DEG;
+            float rz = bone.rotation[2] * DEG;
+            if (Math.abs(rx) > 1e-6f || Math.abs(ry) > 1e-6f || Math.abs(rz) > 1e-6f) {
+                b.add("rotation", cleanVector(rx, ry, rz));
+            }
+
+            JsonArray cubes = new JsonArray();
+            for (Cube cube : bone.cubes) {
+                try {
+                    BlockbenchCube bb = restoreBlockbenchCube(cube.faces, 0.0f, texW, texH);
+                    JsonObject c = new JsonObject();
+                    c.add("origin", cleanVector(bb.origin));
+                    c.add("size", cleanVector(bb.size));
+                    c.add("pivot", cleanVector(bb.pivot));
+                    c.add("rotation", cleanVector(bb.rotation));
+
+                    JsonObject uv = new JsonObject();
+                    for (Map.Entry<String, UVBox> e : bb.uv.entrySet()) {
+                        JsonObject face = new JsonObject();
+                        JsonArray uvArr = new JsonArray();
+                        uvArr.add(new JsonPrimitive(cleanNumber(e.getValue().u)));
+                        uvArr.add(new JsonPrimitive(cleanNumber(e.getValue().v)));
+                        face.add("uv", uvArr);
+                        JsonArray sizeArr = new JsonArray();
+                        sizeArr.add(new JsonPrimitive(cleanNumber(e.getValue().uSize)));
+                        sizeArr.add(new JsonPrimitive(cleanNumber(e.getValue().vSize)));
+                        face.add("uv_size", sizeArr);
+                        uv.add(e.getKey(), face);
+                    }
+                    c.add("uv", uv);
+                    cubes.add(c);
+                } catch (RuntimeException ex) {
+                    // Upstream swallows per-cube failures so one bad cube cannot kill the model.
+                }
+            }
+            if (cubes.size() > 0) {
+                b.add("cubes", cubes);
+            }
+            bonesArr.add(b);
+        }
+
+        JsonObject geometry = new JsonObject();
+        geometry.add("description", description);
+        geometry.add("bones", bonesArr);
+
+        JsonArray geometryArr = new JsonArray();
+        geometryArr.add(geometry);
+
+        JsonObject root = new JsonObject();
+        root.addProperty("format_version", "1.12.0");
+        root.add("minecraft:geometry", geometryArr);
+
+        return root.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    private void parseLegacyYsmInfo(YsmByteReader r) throws IOException {
+        String infoName = r.readString();
+        String infoTips = r.readString();
+
+        JsonArray extraAnimNames = new JsonArray();
+        long extraAnims = r.readVarint();
+        for (long i = 0; i < extraAnims; i++) {
+            extraAnimNames.add(r.readString());
+        }
+
+        JsonArray authors = new JsonArray();
+        long authorCount = r.readVarint();
+        for (long i = 0; i < authorCount; i++) {
+            authors.add(r.readString());
+        }
+
+        String license = r.readString();
+        boolean free = r.readVarint() != 0;
+
+        JsonObject info = new JsonObject();
+        info.addProperty("name", infoName);
+        info.addProperty("tips", infoTips);
+        info.add("authors", authors);
+        info.addProperty("license", license);
+        info.add("extra_animation_names", extraAnimNames);
+        info.addProperty("free", free);
+
+        byte[] infoJson = info.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        outputs.put("info.json", infoJson);
+    }
+    // ------------------------------------------------------------------ animations
+
+    private byte[] parseAnimations(YsmByteReader r) throws IOException {
+        if (format > 15) {
+            r.readString(); // per-blob sha256, unused by the mod
+        }
+
+        JsonObject animationsDesc = new JsonObject();
+        long animCount = r.readVarint();
+        for (long anim = 0; anim < animCount; anim++) {
+            String animName = r.readString();
+            JsonObject animObj = new JsonObject();
+
+            float animLen = r.readFloat() / 20.0f;
+            if (animLen > 0.0f && !Float.isInfinite(animLen)) {
+                animObj.addProperty("animation_length", animLen);
+            }
+
+            int loop = (int) r.readVarint();
+            if (loop == 1) {
+                animObj.addProperty("loop", true);
+            } else if (loop == 3) {
+                animObj.addProperty("loop", "hold_on_last_frame");
+            }
+
+            if (format > 9) {
+                r.expectVarint(0, "animation flag A");
+                r.expectVarint(0, "animation flag B");
+
+                long blendWeightMolangs = r.readVarint();
+                for (long i = 0; i < blendWeightMolangs; i++) {
+                    int type = r.readByte();
+                    if (type == 0x01) {
+                        animObj.addProperty("blend_weight", r.readFloat());
+                    } else if (type == 0x02) {
+                        animObj.addProperty("blend_weight", r.readString());
+                    } else {
+                        throw new IOException("Unknown blend_weight molang type: " + type);
+                    }
+                }
+                r.expectVarint(0, "animation flag C");
+            }
+
+            long boneCount = r.readVarint();
+            JsonObject bonesObj = new JsonObject();
+            for (long i = 0; i < boneCount; i++) {
+                String boneName = r.readString();
+                JsonObject boneData = new JsonObject();
+
+                BonesKeyFrame rotation = parseChannel(r);
+                BonesKeyFrame position = parseChannel(r);
+                BonesKeyFrame scale = parseChannel(r);
+
+                JsonElement rotJson = channelToJson(rotation);
+                if (rotJson != null) {
+                    boneData.add("rotation", rotJson);
+                }
+                JsonElement posJson = channelToJson(position);
+                if (posJson != null) {
+                    boneData.add("position", posJson);
+                }
+                JsonElement scaleJson = channelToJson(scale);
+                if (scaleJson != null) {
+                    boneData.add("scale", scaleJson);
+                }
+
+                if (boneData.size() > 0) {
+                    bonesObj.add(boneName, boneData);
+                }
+            }
+            if (bonesObj.size() > 0) {
+                animObj.add("bones", bonesObj);
+            }
+
+            TimeLine tl = parseTimeLine(r);
+            if (tl != null && !tl.times.isEmpty()) {
+                JsonObject tlObj = new JsonObject();
+                for (TimeLine.Entry e : tl.times) {
+                    JsonArray events = new JsonArray();
+                    for (String s : e.values) {
+                        events.add(s);
+                    }
+                    tlObj.add(defaultFloat(e.time), events);
+                }
+                animObj.add("timeline", tlObj);
+            }
+
+            if (format > 9) {
+                Effects effects = parseEffect(r);
+                if (effects != null && !effects.effects.isEmpty()) {
+                    JsonObject efObj = new JsonObject();
+                    for (Effects.Entry e : effects.effects) {
+                        JsonObject item = new JsonObject();
+                        item.addProperty("effect", e.effect);
+                        String key = Math.abs(e.time) < 1e-6f ? "0.0" : defaultFloat(e.time);
+                        efObj.add(key, item);
+                    }
+                    animObj.add("sound_effects", efObj);
+                }
+            }
+
+            animationsDesc.add(animName, animObj);
+        }
+
+        JsonObject root = new JsonObject();
+        root.addProperty("format_version", "1.8.0");
+        if (animationsDesc.size() > 0) {
+            root.add("animations", animationsDesc);
+        }
+        return root.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    /** A molang value is either a number or a string expression. */
+    private static final class MolangValue {
+        final Float number;
+        final String text;
+
+        private MolangValue(Float number, String text) {
+            this.number = number;
+            this.text = text;
+        }
+
+        static MolangValue of(float v) {
+            return new MolangValue(v, null);
+        }
+
+        static MolangValue of(String s) {
+            return new MolangValue(null, s);
+        }
+
+        boolean isNumber() {
+            return number != null;
+        }
+    }
+
+    private static final class MolangPair {
+        final MolangValue[] m = new MolangValue[3];
+    }
+
+    private static final class Keyframe {
+        MolangPair post;
+        MolangPair pre;
+        int lerpMode;
+    }
+
+    private static final class BonesKeyFrame {
+        final List<float[]> times = new ArrayList<>();
+        final List<Keyframe> frames = new ArrayList<>();
+    }
+
+    private static final class TimeLine {
+        static final class Entry {
+            float time;
+            List<String> values;
+        }
+
+        final List<Entry> times = new ArrayList<>();
+    }
+
+    private static final class Effects {
+        static final class Entry {
+            float time;
+            String effect;
+        }
+
+        final List<Entry> effects = new ArrayList<>();
+    }
+
+    /** Reads one rotation/position/scale channel; a leading 0 means "channel absent". */
+    private static BonesKeyFrame parseChannel(YsmByteReader r) throws IOException {
+        long molangs = r.readVarint();
+        if (molangs == 0) {
+            return null;
+        }
+
+        BonesKeyFrame kf = new BonesKeyFrame();
+        for (long i = 0; i < molangs; i++) {
+            float time = r.readFloat() / 20.0f;
+            int lerpMode = (int) r.readVarint();
+
+            MolangPair first = readMolangPair(r);
+            long hasPre = r.readVarint();
+            if (hasPre >= 2) {
+                throw new IOException("Unexpected keyframe pre-flag: " + hasPre);
+            }
+
+            Keyframe frame = new Keyframe();
+            frame.lerpMode = lerpMode;
+            if (hasPre != 0) {
+                // Note the upstream swap: the first group becomes "pre", the second "post".
+                frame.pre = first;
+                frame.post = readMolangPair(r);
+            } else {
+                frame.post = first;
+            }
+
+            kf.times.add(new float[] { time });
+            kf.frames.add(frame);
+        }
+        return kf;
+    }
+
+    private static MolangPair readMolangPair(YsmByteReader r) throws IOException {
+        MolangPair pair = new MolangPair();
+        for (int j = 0; j < 3; j++) {
+            int type = r.readByte();
+            if (type == 0x01) {
+                pair.m[j] = MolangValue.of(r.readFloat());
+            } else if (type == 0x02) {
+                pair.m[j] = MolangValue.of(r.readString());
+            } else {
+                throw new IOException("Unknown keyframe value type: " + type);
+            }
+        }
+        return pair;
+    }
+
+    private static Effects parseEffect(YsmByteReader r) throws IOException {
+        long header = r.readVarint();
+        if (header == 0) {
+            return null;
+        }
+        Effects eff = new Effects();
+        for (long i = 0; i < header; i++) {
+            Effects.Entry e = new Effects.Entry();
+            e.effect = r.readString();
+            e.time = r.readFloat() / 20.0f;
+            eff.effects.add(e);
+        }
+        return eff;
+    }
+
+    private static TimeLine parseTimeLine(YsmByteReader r) throws IOException {
+        long header = r.readVarint();
+        if (header == 0) {
+            return null;
+        }
+        TimeLine timeline = new TimeLine();
+        for (long i = 0; i < header; i++) {
+            TimeLine.Entry e = new TimeLine.Entry();
+            long inside = r.readVarint();
+            e.values = new ArrayList<>();
+            for (long j = 0; j < inside; j++) {
+                e.values.add(r.readString());
+            }
+            e.time = r.readFloat() / 20.0f;
+            timeline.times.add(e);
+        }
+        return timeline;
+    }
+
+    /**
+     * Converts one channel to its JSON form. The result is a bare molang value when the channel is
+     * a single linear keyframe at t=0, otherwise an object keyed by timestamp.
+     */
+    private static JsonElement channelToJson(BonesKeyFrame channel) {
+        if (channel == null || channel.frames.isEmpty()) {
+            return null;
+        }
+
+        // A lone linear keyframe at t=0 collapses to a bare value.
+        if (channel.frames.size() == 1 && Math.abs(channel.times.get(0)[0]) < 1e-9f) {
+            Keyframe only = channel.frames.get(0);
+            if (only.pre == null && only.lerpMode == 0) {
+                return molangToJson(only.post);
+            }
+        }
+
+        JsonObject keyframes = new JsonObject();
+        for (int i = 0; i < channel.frames.size(); i++) {
+            float time = channel.times.get(i)[0];
+            Keyframe kf = channel.frames.get(i);
+
+            String tStr;
+            if (Math.abs(time) < 1e-6f) {
+                tStr = "0.0";
+            } else {
+                String s = String.format(Locale.ROOT, "%.6f", time);
+                int end = s.length();
+                while (end > 0 && s.charAt(end - 1) == '0') {
+                    end--;
+                }
+                s = s.substring(0, end);
+                if (!s.isEmpty() && s.charAt(s.length() - 1) == '.') {
+                    s = s + "0";
+                }
+                tStr = s;
+            }
+
+            JsonElement val;
+            if (kf.pre == null && kf.lerpMode == 0) {
+                val = molangToJson(kf.post);
+            } else {
+                JsonObject kfData = new JsonObject();
+                kfData.add("post", molangToJson(kf.post));
+                if (kf.pre != null) {
+                    kfData.add("pre", molangToJson(kf.pre));
+                }
+                if (kf.lerpMode == 1) {
+                    kfData.addProperty("lerp_mode", "step");
+                } else if (kf.lerpMode == 2) {
+                    kfData.addProperty("lerp_mode", "catmullrom");
+                }
+                val = kfData;
+            }
+
+            // LinkedTreeMap keeps the original position when re-adding an existing key, matching
+            // the upstream "replace the last entry in place" behaviour.
+            keyframes.add(tStr, val);
+        }
+        return keyframes;
+    }
+
+    private static JsonElement molangToJson(MolangPair mp) {
+        MolangValue a = mp.m[0];
+        MolangValue b = mp.m[1];
+        MolangValue c = mp.m[2];
+
+        if (a.isNumber() && b.isNumber() && c.isNumber()) {
+            float f0 = a.number;
+            float f1 = b.number;
+            float f2 = c.number;
+            if (Math.abs(f0 - f1) < 1e-6f && Math.abs(f1 - f2) < 1e-6f) {
+                return new JsonPrimitive(Math.abs(f0) < 1e-6f ? 0.0f : f0);
+            }
+        } else if (!a.isNumber() && !b.isNumber() && !c.isNumber()) {
+            if (a.text.equals(b.text) && a.text.equals(c.text)) {
+                return new JsonPrimitive(a.text);
+            }
+        }
+
+        JsonArray arr = new JsonArray();
+        for (MolangValue v : mp.m) {
+            if (v.isNumber()) {
+                arr.add(new JsonPrimitive(Math.abs(v.number) < 1e-6f ? 0.0f : v.number));
+            } else {
+                arr.add(new JsonPrimitive(v.text));
+            }
+        }
+        return arr;
+    }
+
+    // ------------------------------------------------------------------ cube restoration
+
+    private static final class UVBox {
+        float u;
+        float v;
+        float uSize;
+        float vSize;
+    }
+
+    private static final class BlockbenchCube {
+        float[] origin;
+        float[] size;
+        float[] pivot;
+        float[] rotation;
+        final Map<String, UVBox> uv = new LinkedHashMap<>();
+    }
+
+    private static final class FaceInfo {
+        float[] nW;
+        float[] tU;
+        float[] tV;
+        Face rawF;
+    }
+
+    private static final class Mat3 {
+        float[] c0;
+        float[] c1;
+        float[] c2;
+
+        float det() {
+            return dot(c0, cross(c1, c2));
+        }
+
+        /** {@code mat.T @ v} */
+        float[] transposeMul(float[] v) {
+            return new float[] { dot(c0, v), dot(c1, v), dot(c2, v) };
+        }
+    }
+
+    private static final class Bone {
+        String parent;
+        final List<Cube> cubes = new ArrayList<>();
+        String name;
+        float[] pivot;
+        float[] rotation;
+    }
+
+    private static final class Cube {
+        final List<Face> faces = new ArrayList<>();
+    }
+
+    private static final class Vertex {
+        final float[] vec;
+        float u;
+        float v;
+
+        Vertex(float[] vec) {
+            this.vec = vec;
+        }
+    }
+
+    private static final class Face {
+        float[] normal;
+        final Vertex[] vertices = new Vertex[4];
+    }
+
+    private static float[] sub(float[] a, float[] b) {
+        return new float[] { a[0] - b[0], a[1] - b[1], a[2] - b[2] };
+    }
+
+    private static float[] add(float[] a, float[] b) {
+        return new float[] { a[0] + b[0], a[1] + b[1], a[2] + b[2] };
+    }
+
+    private static float[] mul(float[] a, float s) {
+        return new float[] { a[0] * s, a[1] * s, a[2] * s };
+    }
+
+    private static float[] div(float[] a, float s) {
+        return new float[] { a[0] / s, a[1] / s, a[2] / s };
+    }
+
+    private static float[] mulEach(float[] a, float[] b) {
+        return new float[] { a[0] * b[0], a[1] * b[1], a[2] * b[2] };
+    }
+
+    private static float dot(float[] a, float[] b) {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    }
+
+    private static float[] cross(float[] a, float[] b) {
+        return new float[] {
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0]
+        };
+    }
+
+    private static float length(float[] a) {
+        return (float) Math.sqrt(dot(a, a));
+    }
+
+    private static float[] normalize(float[] a) {
+        float l = length(a);
+        return l > 1e-8f ? div(a, l) : new float[] { 0, 0, 0 };
+    }
+
+    private static float[] roundVec(float[] a) {
+        return new float[] { stdRound(a[0]), stdRound(a[1]), stdRound(a[2]) };
+    }
+
+    /** {@code std::round}: half away from zero (Java's {@code Math.round} rounds half up instead). */
+    private static float stdRound(float v) {
+        return (float) Math.floor(Math.abs((double) v) + 0.5d) * (v < 0.0f ? -1.0f : 1.0f);
+    }
+
+    private static float cleanVal(float v) {
+        return stdRound(v * 10000.0f) / 10000.0f;
+    }
+
+    private static float cleanNumber(float value) {
+        if (Math.abs(value) < 1e-9f) {
+            return 0.0f;
+        }
+        float roundedInt = stdRound(value);
+        if (Math.abs(value - roundedInt) < 1e-6f) {
+            return roundedInt;
+        }
+        return stdRound(value * 100000.0f) / 100000.0f;
+    }
+
+    private static JsonArray cleanVector(float[] vec) {
+        JsonArray arr = new JsonArray();
+        arr.add(new JsonPrimitive(cleanNumber(vec[0])));
+        arr.add(new JsonPrimitive(cleanNumber(vec[1])));
+        arr.add(new JsonPrimitive(cleanNumber(vec[2])));
+        return arr;
+    }
+
+    private static JsonArray cleanVector(float x, float y, float z) {
+        return cleanVector(new float[] { x, y, z });
+    }
+
+    private static float[] matrixToEulerXyz(Mat3 m) {
+        float sy = (float) Math.sqrt(m.c0[0] * m.c0[0] + m.c0[1] * m.c0[1]);
+        boolean singular = sy < 1e-6f;
+        float xRad;
+        float yRad;
+        float zRad;
+        if (!singular) {
+            xRad = (float) Math.atan2(m.c1[2], m.c2[2]);
+            yRad = (float) Math.atan2(-m.c0[2], sy);
+            zRad = (float) Math.atan2(m.c0[1], m.c0[0]);
+        } else {
+            xRad = (float) Math.atan2(-m.c2[1], m.c1[1]);
+            yRad = (float) Math.atan2(-m.c0[2], sy);
+            zRad = 0.0f;
+        }
+        return new float[] { xRad * DEG, yRad * DEG, zRad * DEG };
+    }
+
+    private static void getExpectedUvDirs(float[] localNormal, float[][] out) {
+        float[] n = roundVec(localNormal);
+        out[0] = new float[] { 0, 0, 0 };
+        out[1] = new float[] { 0, 0, 0 };
+        if (n[0] == -1) {
+            out[0] = new float[] { 0, 0, 1 };
+            out[1] = new float[] { 0, -1, 0 };
+            return;
+        }
+        if (n[0] == 1) {
+            out[0] = new float[] { 0, 0, -1 };
+            out[1] = new float[] { 0, -1, 0 };
+            return;
+        }
+        if (n[1] == 1) {
+            out[0] = new float[] { -1, 0, 0 };
+            out[1] = new float[] { 0, 0, -1 };
+            return;
+        }
+        if (n[1] == -1) {
+            out[0] = new float[] { -1, 0, 0 };
+            out[1] = new float[] { 0, 0, 1 };
+            return;
+        }
+        if (n[2] == -1) {
+            out[0] = new float[] { -1, 0, 0 };
+            out[1] = new float[] { 0, -1, 0 };
+            return;
+        }
+        if (n[2] == 1) {
+            out[0] = new float[] { 1, 0, 0 };
+            out[1] = new float[] { 0, -1, 0 };
+        }
+    }
+
+    /**
+     * Recovers a Blockbench-style cube (origin/size/pivot/rotation/per-face UV) from the raw set of
+     * textured quads stored in the model. The stored representation is axis-agnostic: the original
+     * parser scores all 48 orthonormal axis frame candidates against the quad normals and UV
+     * directions and keeps the best one, then re-derives the box from that frame.
+     */
+    private static BlockbenchCube restoreBlockbenchCube(List<Face> facesData, float originalInflate,
+                                                        int textureWidth, int textureHeight) {
+        // Upstream keeps a std::set of unique points, but only ever uses it for min/max bounds and
+        // for the largest absolute extent. Those are duplicate-insensitive, so the dedup step is
+        // skipped here; it cannot change the result.
+        List<float[]> points = new ArrayList<>();
+
+        List<float[]> candidateAxes = new ArrayList<>();
+        List<FaceInfo> faceInfos = new ArrayList<>();
+
+        for (Face f : facesData) {
+            float[][] verts = new float[4][];
+            for (int i = 0; i < 4; i++) {
+                verts[i] = mul(f.vertices[i].vec, 16.0f);
+                points.add(new float[] {
+                        stdRound(verts[i][0] * 10000.0f) / 10000.0f,
+                        stdRound(verts[i][1] * 10000.0f) / 10000.0f,
+                        stdRound(verts[i][2] * 10000.0f) / 10000.0f
+                });
+            }
+
+            float[] nW = f.normal;
+            float[] tU = new float[] { 0, 0, 0 };
+            float[] tV = new float[] { 0, 0, 0 };
+
+            for (int i = 0; i < 4; i++) {
+                int j = (i + 1) % 4;
+                float[] dx = sub(verts[i], verts[j]);
+                float du = f.vertices[i].u - f.vertices[j].u;
+                float dv = f.vertices[i].v - f.vertices[j].v;
+                float lenDx = length(dx);
+
+                if (lenDx < 1e-5f) {
+                    continue;
+                }
+                if (Math.abs(du) > 1e-5f && Math.abs(dv) < 1e-5f) {
+                    tU = mul(div(dx, lenDx), du > 0 ? 1.0f : -1.0f);
+                }
+                if (Math.abs(dv) > 1e-5f && Math.abs(du) < 1e-5f) {
+                    tV = mul(div(dx, lenDx), dv > 0 ? 1.0f : -1.0f);
+                }
+            }
+
+            FaceInfo info = new FaceInfo();
+            info.nW = nW;
+            info.tU = tU;
+            info.tV = tV;
+            info.rawF = f;
+            faceInfos.add(info);
+
+            candidateAxes.add(nW);
+            if (length(tU) > 0.5f) {
+                candidateAxes.add(tU);
+            }
+            if (length(tV) > 0.5f) {
+                candidateAxes.add(tV);
+            }
+        }
+
+        List<float[]> rawAxes = new ArrayList<>();
+        for (float[] vec : candidateAxes) {
+            float[] vecNorm = normalize(vec);
+            boolean axisExists = false;
+            for (float[] a : rawAxes) {
+                if (Math.abs(dot(vecNorm, a)) > 0.95f) {
+                    axisExists = true;
+                    break;
+                }
+            }
+            if (!axisExists) {
+                rawAxes.add(vecNorm);
+            }
+            if (rawAxes.size() == 3) {
+                break;
+            }
+        }
+
+        if (rawAxes.size() == 1) {
+            float[] n = rawAxes.get(0);
+            float[] temp = Math.abs(n[0]) < 0.9f ? new float[] { 1, 0, 0 } : new float[] { 0, 1, 0 };
+            float[] u = normalize(cross(n, temp));
+            rawAxes.add(u);
+            rawAxes.add(normalize(cross(n, u)));
+        } else if (rawAxes.size() == 2) {
+            float[] w = cross(rawAxes.get(0), rawAxes.get(1));
+            if (length(w) > 1e-5f) {
+                rawAxes.add(normalize(w));
+            }
+        } else if (rawAxes.isEmpty()) {
+            rawAxes.add(new float[] { 1, 0, 0 });
+            rawAxes.add(new float[] { 0, 1, 0 });
+            rawAxes.add(new float[] { 0, 0, 1 });
+        }
+
+        float bestScore = Float.NEGATIVE_INFINITY;
+        Mat3 bestRotMatrix = null;
+        float[] bestEuler = new float[] { 0, 0, 0 };
+        float minEulerSum = Float.POSITIVE_INFINITY;
+
+        int[][] perms = { { 0, 1, 2 }, { 0, 2, 1 }, { 1, 0, 2 }, { 1, 2, 0 }, { 2, 0, 1 }, { 2, 1, 0 } };
+        float[][] signs = {
+                { 1, 1, 1 }, { 1, 1, -1 }, { 1, -1, 1 }, { 1, -1, -1 },
+                { -1, 1, 1 }, { -1, 1, -1 }, { -1, -1, 1 }, { -1, -1, -1 }
+        };
+
+        for (int[] p : perms) {
+            for (float[] s : signs) {
+                Mat3 mat = new Mat3();
+                mat.c0 = mul(rawAxes.get(p[0]), s[0]);
+                mat.c1 = mul(rawAxes.get(p[1]), s[1]);
+                mat.c2 = mul(rawAxes.get(p[2]), s[2]);
+
+                if (mat.det() < 0.9f) {
+                    continue;
+                }
+
+                Mat3 rotMat = new Mat3();
+                rotMat.c0 = normalize(mat.c0);
+                float[] projOn0 = mul(rotMat.c0, dot(mat.c1, rotMat.c0));
+                rotMat.c1 = normalize(sub(mat.c1, projOn0));
+                rotMat.c2 = normalize(cross(rotMat.c0, rotMat.c1));
+
+                float score = 0.0f;
+                float[][] dirs = new float[2][];
+                for (FaceInfo info : faceInfos) {
+                    float[] nLocal = rotMat.transposeMul(info.nW);
+                    float[] tULocal = rotMat.transposeMul(info.tU);
+                    float[] tVLocal = rotMat.transposeMul(info.tV);
+
+                    getExpectedUvDirs(nLocal, dirs);
+                    score += Math.abs(dot(tULocal, dirs[0]));
+                    score += Math.abs(dot(tVLocal, dirs[1]));
+                }
+
+                float[] euler = matrixToEulerXyz(rotMat);
+                float eulerSum = Math.abs(euler[0]) + Math.abs(euler[1]) + Math.abs(euler[2]);
+
+                if (score > bestScore + 1e-4f) {
+                    bestScore = score;
+                    bestRotMatrix = rotMat;
+                    bestEuler = euler;
+                    minEulerSum = eulerSum;
+                } else if (Math.abs(score - bestScore) <= 1e-4f && eulerSum < minEulerSum) {
+                    bestRotMatrix = rotMat;
+                    bestEuler = euler;
+                    minEulerSum = eulerSum;
+                }
+            }
+        }
+
+        if (bestRotMatrix == null) {
+            throw new IllegalStateException("Could not determine a valid cube orientation");
+        }
+
+        float[] localMin = { 1e9f, 1e9f, 1e9f };
+        float[] localMax = { -1e9f, -1e9f, -1e9f };
+        for (float[] pt : points) {
+            float[] localPt = bestRotMatrix.transposeMul(pt);
+            for (int i = 0; i < 3; i++) {
+                localMin[i] = Math.min(localMin[i], localPt[i]);
+                localMax[i] = Math.max(localMax[i], localPt[i]);
+            }
+        }
+
+        float[] localCenter = {
+                (localMin[0] + localMax[0]) / 2.0f,
+                (localMin[1] + localMax[1]) / 2.0f,
+                (localMin[2] + localMax[2]) / 2.0f
+        };
+
+        float[] dumpCenter = add(add(mul(bestRotMatrix.c0, localCenter[0]),
+                mul(bestRotMatrix.c1, localCenter[1])), mul(bestRotMatrix.c2, localCenter[2]));
+
+        float[] bbPivot = { -dumpCenter[0], dumpCenter[1], dumpCenter[2] };
+
+        float[] sizeSigns = { 1.0f, 1.0f, 1.0f };
+        for (int axIdx = 0; axIdx < 3; axIdx++) {
+            float[] localAx = axIdx == 0 ? bestRotMatrix.c0 : (axIdx == 1 ? bestRotMatrix.c1 : bestRotMatrix.c2);
+            for (FaceInfo info : faceInfos) {
+                float[] nLocal = bestRotMatrix.transposeMul(info.nW);
+                float nLocalVal = nLocal[axIdx];
+
+                if (Math.abs(nLocalVal) > 0.5f) {
+                    float[] faceCenter = { 0, 0, 0 };
+                    for (int i = 0; i < 4; i++) {
+                        faceCenter = add(faceCenter, mul(info.rawF.vertices[i].vec, 16.0f));
+                    }
+                    faceCenter = div(faceCenter, 4.0f);
+                    float[] offset = sub(faceCenter, dumpCenter);
+
+                    float dotOffset = dot(offset, localAx);
+                    if (Math.abs(dotOffset) > 1e-3f && dotOffset * nLocalVal < 0) {
+                        sizeSigns[axIdx] = -1.0f;
+                    }
+                    break;
+                }
+            }
+        }
+
+        float[] bbRot = { -bestEuler[0], -bestEuler[1], bestEuler[2] };
+
+        float sxMax = 0.0f;
+        float syMax = 0.0f;
+        float szMax = 0.0f;
+        for (float[] pt : points) {
+            float[] d = sub(pt, dumpCenter);
+            sxMax = Math.max(sxMax, Math.abs(dot(d, bestRotMatrix.c0)));
+            syMax = Math.max(syMax, Math.abs(dot(d, bestRotMatrix.c1)));
+            szMax = Math.max(szMax, Math.abs(dot(d, bestRotMatrix.c2)));
+        }
+
+        float[] bbSize = {
+                (sxMax * 2 - 2 * originalInflate) * sizeSigns[0],
+                (syMax * 2 - 2 * originalInflate) * sizeSigns[1],
+                (szMax * 2 - 2 * originalInflate) * sizeSigns[2]
+        };
+
+        float[] bbOrigin = sub(bbPivot, div(bbSize, 2.0f));
+
+        BlockbenchCube result = new BlockbenchCube();
+        result.origin = bbOrigin;
+        result.size = bbSize;
+        result.pivot = bbPivot;
+        result.rotation = bbRot;
+
+        float[][] dirs = new float[2][];
+        for (FaceInfo info : faceInfos) {
+            float[] nLocal = bestRotMatrix.transposeMul(info.nW);
+            float[] tULocal = bestRotMatrix.transposeMul(info.tU);
+            float[] tVLocal = bestRotMatrix.transposeMul(info.tV);
+
+            getExpectedUvDirs(nLocal, dirs);
+            float[] expU = mulEach(dirs[0], sizeSigns);
+            float[] expV = mulEach(dirs[1], sizeSigns);
+
+            float uMin = 1e9f;
+            float vMin = 1e9f;
+            float uMax = -1e9f;
+            float vMax = -1e9f;
+            for (int i = 0; i < 4; i++) {
+                float u = info.rawF.vertices[i].u * textureWidth;
+                float v = info.rawF.vertices[i].v * textureHeight;
+                uMin = Math.min(uMin, u);
+                uMax = Math.max(uMax, u);
+                vMin = Math.min(vMin, v);
+                vMax = Math.max(vMax, v);
+            }
+
+            float uStart = uMin;
+            float vStart = vMin;
+            float uSz = uMax - uMin;
+            float vSz = vMax - vMin;
+
+            if (dot(tULocal, expU) < -0.2f) {
+                uStart = uMax;
+                uSz = -uSz;
+            }
+            if (dot(tVLocal, expV) < -0.2f) {
+                vStart = vMax;
+                vSz = -vSz;
+            }
+
+            UVBox box = new UVBox();
+            box.u = cleanVal(uStart);
+            box.v = cleanVal(vStart);
+            box.uSize = cleanVal(uSz);
+            box.vSize = cleanVal(vSz);
+
+            if (dot(nLocal, new float[] { 1, 0, 0 }) > 0.9f) {
+                result.uv.put("east", box);
+            } else if (dot(nLocal, new float[] { -1, 0, 0 }) > 0.9f) {
+                result.uv.put("west", box);
+            } else if (dot(nLocal, new float[] { 0, 1, 0 }) > 0.9f) {
+                result.uv.put("up", box);
+            } else if (dot(nLocal, new float[] { 0, -1, 0 }) > 0.9f) {
+                result.uv.put("down", box);
+            } else if (dot(nLocal, new float[] { 0, 0, 1 }) > 0.9f) {
+                result.uv.put("south", box);
+            } else if (dot(nLocal, new float[] { 0, 0, -1 }) > 0.9f) {
+                result.uv.put("north", box);
+            }
+        }
+
+        return result;
+    }
+
+    // ------------------------------------------------------------------ textures
+
+    /**
+     * Textures are stored as raw RGBA plus dimensions (upstream encodes them with fpng); the mod
+     * needs PNG, so they are re-encoded here.
+     */
+    private static byte[] encodeRgbaToPng(byte[] rgba, int width, int height) throws IOException {
+        long expected = (long) width * (long) height * 4L;
+        if (width <= 0 || height <= 0 || expected != rgba.length) {
+            throw new IOException("Texture payload mismatch: " + width + "x" + height
+                    + " needs " + expected + " bytes but got " + rgba.length);
+        }
+
+        java.awt.image.BufferedImage image =
+                new java.awt.image.BufferedImage(width, height, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+        int[] argb = new int[width * height];
+        for (int i = 0, p = 0; i < argb.length; i++, p += 4) {
+            int r = rgba[p] & 0xFF;
+            int g = rgba[p + 1] & 0xFF;
+            int b = rgba[p + 2] & 0xFF;
+            int a = rgba[p + 3] & 0xFF;
+            argb[i] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+        image.setRGB(0, 0, width, height, argb, 0, width);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        if (!javax.imageio.ImageIO.write(image, "png", out)) {
+            throw new IOException("No PNG encoder available");
+        }
+        return out.toByteArray();
+    }
+
+    /** Mimics {@code std::ostream} default float formatting (6 significant digits, no trailing zeros). */
+    private static String defaultFloat(float v) {
+        java.math.BigDecimal bd = new java.math.BigDecimal(Float.toString(v))
+                .round(new java.math.MathContext(6));
+        String s = bd.stripTrailingZeros().toPlainString();
+        return s.isEmpty() ? "0" : s;
+    }
+}
