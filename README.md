@@ -1,20 +1,297 @@
-## TemplateDevEnv
+# Yes Steve Model Unofficial — 1.12.2
 
-Template workspace for modding Minecraft 1.12.2. Licensed under MIT, it is made for public use.
+An unofficial Minecraft 1.12.2 port of Yes Steve Model, with **YSGP v3 (new encryption format) support**.
 
-This template currently utilizies **Gradle 8.7** + **[RetroFuturaGradle](https://github.com/GTNewHorizons/RetroFuturaGradle) 1.3.35** + **Forge 14.23.5.2847**.
+[中文](#中文) · [English](#english)
 
-With **coremod and mixin support** that is easy to configure.
+---
+---
 
-### Instructions:
+<a id="中文"></a>
 
-1. Click `use this template` at the top.
-2. Clone the repository you have created with this template.
-3. In the local repository, run the command `gradlew setupDecompWorkspace`
-4. Open the project folder in IDEA.
-5. Right-click in IDEA `build.gradle` of your project, and select `Link Gradle Project`, after completion, hit `Refresh All` in the gradle tab on the right.
-6. Run `gradlew runClient` and `gradlew runServer`, or use the auto-imported run configurations in IntelliJ like `1. Run Client`.
+## 中文
 
-### Mixins:
+Yes Steve Model 的非官方 1.12.2 移植。本分支在其基础上做了两件事：
 
-- When writing Mixins on IntelliJ, it is advisable to use latest [MinecraftDev Fork for RetroFuturaGradle](https://github.com/eigenraven/MinecraftDev/releases).
+1. **新增对 YSGP v3（新版加密格式）模型文件的读取支持**；
+2. **修复了导致游戏 preInit 阶段崩溃的 Jackson classpath 问题**。
+
+> 上游项目：[sddsd2332/YesSteveModel-Unofficial](https://github.com/sddsd2332/YesSteveModel-Unofficial)
+> 本仓库为私有自用/备份分支。
+
+### 一、模型格式支持情况
+
+`.ysm` 文件有三种容器版本。本分支之前的版本只能读 v1 / v2。
+
+| 格式 | 文件头特征 | 状态 |
+|---|---|---|
+| YSGP v1 | 偏移 0 直接是 `YSGP` 魔数 + 版本 1（AES + Deflate） | 原本支持 |
+| YSGP v2 | 偏移 0 直接是 `YSGP` 魔数 + 版本 2（MD5 派生密钥的 AES） | 原本支持 |
+| **YSGP v3（新版）** | **UTF-8 BOM + `YSGP` 文本头，`<crypto> 3`** | **本分支新增** |
+
+v3 内部有多种二进制布局，由文本头里的 `<format>` 决定：
+
+| `<format>` | 布局 | 状态 |
+|---|---|---|
+| `< 4` | legacyV1 | ✅ 已实现 |
+| `4 – 15` | legacyV15 | ❌ 未实现（抛出明确异常） |
+| `> 15` | modern | ❌ 未实现（抛出明确异常） |
+
+未实现的布局会抛出清晰的「未实现」异常并被记录到日志，**不会**产生错乱的模型数据。
+
+### 二、v3 格式与解密链路（维护参考）
+
+v3 文件的整体结构：
+
+```
+[0 .. headerLen)        UTF-8 文本头，以 BOM + "YSGP" 开头（含 <format>/<crypto> 等标签）
+[headerLen]             0x00 终止符
+[headerLen+1 .. +5)     crypto 版本，小端 uint32，必须为 3
+[.. size-64)            加密载荷
+[size-64 .. size-32)    key（32 字节）
+[size-32 .. size-8)     iv（24 字节）
+[size-8  .. size)       文件校验值，小端 uint64
+```
+
+解密链路（每一步都必须与写入端严格同步）：
+
+1. **完整性校验**：`CityHash64WithSeed(文件[0 .. size-8], SEED_FILE_VERIFICATION)` 必须等于尾部存的校验值；
+2. **魔改 ChaCha20 解密**：注意它是**分块**的，每块的**大小**和**轮数**都由上一块解密结果的 CityHash 重新决定（轮数取 10/20/30）；
+3. **MT19937-64 异或**：种子为 `CityHash64WithSeed(key‖iv, SEED_KEY_DERIVATION)`；
+4. **去掉前缀**：前 2 字节是随机数长度（与 `0x3FF` 掩码），真实载荷在其后；
+5. **魔改 Zstd 解压**：YSM 交换了块类型编码、把块长度异或了 `0xD4E9`，并魔改了校验位，需要先「洗白」成标准 Zstandard 帧再解压；
+6. **解析二进制场景图**，还原出 `main.json` / `arm.json` / `*.animation.json` / `*.png`。
+
+其中 `CityHash` 是**作者魔改过的版本**（换了三个质数 `k0/k1/k2`，并重写了 `Hash128to64`），
+**不能**用任何现成的 CityHash 实现替代。
+
+> 以上实现参考了作者提供的 YSMParser 工具（`YSMParser/external/` 与 `YSMParser/parsers/v3/`）。
+
+### 三、Jackson classpath 问题（已修复）
+
+`geckolib3/geo/raw/pojo/` 下的 17 个 POJO 原本基于 **Jackson**（`ObjectMapper`、`@JsonProperty`、
+`JsonDeserializer` 等）。但 **Forge 1.12.2 的运行环境只自带 Gson，不含 jackson-databind**，
+导致游戏在 preInit 阶段直接崩溃：
+
+```
+NoClassDefFoundError: com/fasterxml/jackson/databind/ObjectMapper
+```
+
+修复方式：把这 17 个 POJO 迁移到 **Gson**（1.12.2 自带，零新增依赖），并移除
+`jackson-databind` 的 embed 依赖。迁移时保持了全部公开 API（getter/setter/字段/枚举常量）不变。
+原始的 Jackson 版本 POJO 保存在 `_jackson-bak/`（未纳入版本控制，仅本地参考）。
+
+### 四、环境要求
+
+- **Minecraft 1.12.2**
+- **Forge 14.23.5.2847**
+- **Java 8**
+
+> ⚠️ 本 jar 使用 `--release 8` 编译，字节码为 Java 8（class major 52）。
+> 这是必须的：游戏运行在 Java 8 上，而 Forge 自带的 ASM 无法处理更高版本的字节码
+> （会报 `IllegalArgumentException` / `NoClassDefFoundError`）。
+
+### 五、安装
+
+1. 从 [Releases](../../releases) 下载 `Yes-Steve-Model-Unofficial-1.0.1-v3.jar`
+   （或使用仓库内 `dist/` 下的同一文件）；
+2. 放入 `.minecraft/mods/`；
+3. 启动游戏。模型文件放在实例的 `config/ysmu/custom/` 目录下。
+
+### 六、构建说明（重要）
+
+**目前本仓库无法直接用原样的 Gradle 配置构建**，原因与代码无关，而是上游工具链变了：
+
+- `build.gradle` 里 pin 的 **RetroFuturaGradle `1.3.35` 已从 GTNH 仓库及各处镜像下架**；
+- 仓库现存的 `2.0.3` / `2.0.4` 均以 **Java 25 编译（class major 69）**，Gradle 8.7 无法处理，
+  需要 Gradle 9 + RFG 2.x 的 API 迁移。
+
+因此 `dist/` 里的成品 jar 是采用**定向编译 + 打包**方式产出的：
+以官方发布的 jar 为基底，重新编译被改动的类（`YesModelUtils`）与新增的 `com.fox.ysmu.ysm` 包，
+连同纯 Java 的 Zstd 解码器一起写回 jar。
+
+若要恢复完整构建流程，需要先把 RFG 升级到可用版本并适配其 API 变化。
+
+新增依赖：
+
+```
+io.airlift:aircompressor:0.27   // 纯 Java Zstandard 解码器，Apache-2.0，无本地库、无运行时依赖
+```
+
+### 七、本次改动清单
+
+- 新增 `com.fox.ysmu.ysm` 包：
+  `YsmCityHash64`、`YsmXChaCha20`、`YsmMt19937_64`、`YsmZstd`、`YsmZstdCodec`、
+  `YsmV3Crypto`、`YsmByteReader`、`YsmV3Parser`
+- `YesModelUtils.input()` 增加 v3 识别与分发（v1/v2 行为不变）
+- 17 个 geckolib POJO：Jackson → Gson
+- `gradle/scripts/dependencies.gradle`：移除 jackson-databind，新增 aircompressor
+
+### 八、验证情况
+
+- 使用真实 v3 模型（`<crypto> 3`、`<format> 1`、182,621 字节）完成端到端解密：
+  文件完整性校验通过 → 解密 → 解压 → 解析；
+- 解出的 `info.json`（名称/作者/协议/免费标记）与文件头中的自述信息完全一致；
+- 解出的几何体声明的贴图尺寸与实际产出的 PNG 尺寸一致；
+- 通过 mod 自身的 `Converter.fromJsonString()` 解析产出的 `main.json` / `arm.json`，
+  并完成序列化往返；
+- 在**游戏实际使用的 Java 8 运行时**（1.8.0_51）上运行验证通过，jar 内全部 483 个 class
+  均为 class major 52。
+
+### 九、许可与致谢
+
+- 本仓库沿用上游的 MIT 许可（见 `LICENSE.md`）；
+- Yes Steve Model 原作者及其模型作者；
+- YSGP v3 解密方式的参考实现来自作者提供的 YSMParser 工具。
+
+---
+---
+
+<a id="english"></a>
+
+## English
+
+An unofficial Minecraft 1.12.2 port of Yes Steve Model. This branch adds two things on top of it:
+
+1. **Support for reading YSGP v3 (the new encryption format) model files**;
+2. **A fix for the Jackson classpath crash that killed the game during `preInit`.**
+
+> Upstream project: [sddsd2332/YesSteveModel-Unofficial](https://github.com/sddsd2332/YesSteveModel-Unofficial)
+> This repository is a private, personal/backup fork.
+
+### 1. Model format support
+
+A `.ysm` file can use one of three container versions. Before this branch, only v1 / v2 could be read.
+
+| Format | Header signature | Status |
+|---|---|---|
+| YSGP v1 | `YSGP` magic at offset 0 + version 1 (AES + Deflate) | Supported originally |
+| YSGP v2 | `YSGP` magic at offset 0 + version 2 (AES with an MD5-derived key) | Supported originally |
+| **YSGP v3 (new)** | **UTF-8 BOM + `YSGP` text header, `<crypto> 3`** | **Added by this branch** |
+
+Inside v3 there are several binary layouts, selected by `<format>` in the text header:
+
+| `<format>` | Layout | Status |
+|---|---|---|
+| `< 4` | legacyV1 | ✅ Implemented |
+| `4 – 15` | legacyV15 | ❌ Not implemented (throws a clear exception) |
+| `> 15` | modern | ❌ Not implemented (throws a clear exception) |
+
+Unimplemented layouts raise an explicit "not implemented" exception and are written to the log.
+They **never** produce garbled model data.
+
+### 2. The v3 format and its decryption chain (maintainer notes)
+
+Overall layout of a v3 file:
+
+```
+[0 .. headerLen)        UTF-8 text header, starting with BOM + "YSGP" (holds <format>/<crypto> ...)
+[headerLen]             0x00 terminator
+[headerLen+1 .. +5)     crypto version, little-endian uint32, must be 3
+[.. size-64)            encrypted payload
+[size-64 .. size-32)    key (32 bytes)
+[size-32 .. size-8)     iv  (24 bytes)
+[size-8  .. size)       file verification value, little-endian uint64
+```
+
+The decryption chain (every step must stay in lockstep with the writer):
+
+1. **Integrity check**: `CityHash64WithSeed(file[0 .. size-8], SEED_FILE_VERIFICATION)` must equal the
+   value stored in the tail;
+2. **Modified ChaCha20**: note that it is **chunked**, and each chunk's **size** and **round count**
+   are re-derived from a CityHash of the previously decrypted chunk (rounds become 10/20/30);
+3. **MT19937-64 XOR**: seeded with `CityHash64WithSeed(key‖iv, SEED_KEY_DERIVATION)`;
+4. **Strip the prefix**: the first 2 bytes are a nonce length (masked with `0x3FF`); the real payload follows;
+5. **Modified Zstd**: YSM permutes the block-type encoding, XORs the block length with `0xD4E9` and
+   alters the checksum, so the frame must first be "washed" back into a standard Zstandard frame
+   before decompression;
+6. **Parse the binary scene graph** into `main.json` / `arm.json` / `*.animation.json` / `*.png`.
+
+The `CityHash` here is a **modified build** (three different primes `k0/k1/k2` and a rewritten
+`Hash128to64`). Any stock CityHash implementation will produce different values and **cannot** be
+substituted.
+
+> The implementation was written against the YSMParser tool provided by the original author
+> (`YSMParser/external/` and `YSMParser/parsers/v3/`).
+
+### 3. The Jackson classpath problem (fixed)
+
+The 17 POJOs under `geckolib3/geo/raw/pojo/` were originally built on **Jackson** (`ObjectMapper`,
+`@JsonProperty`, `JsonDeserializer`, ...). Forge 1.12.2 ships Gson but **not** jackson-databind, so
+the game crashed outright during `preInit`:
+
+```
+NoClassDefFoundError: com/fasterxml/jackson/databind/ObjectMapper
+```
+
+The fix migrates those 17 POJOs to **Gson** (bundled with 1.12.2, so no new dependency) and drops
+the embedded `jackson-databind` dependency. The entire public API (getters/setters/fields/enum
+constants) was kept intact. The pristine Jackson versions are kept in `_jackson-bak/`, which is not
+tracked by git and exists only as a local reference.
+
+### 4. Requirements
+
+- **Minecraft 1.12.2**
+- **Forge 14.23.5.2847**
+- **Java 8**
+
+> ⚠️ This jar is compiled with `--release 8`, i.e. Java 8 bytecode (class major 52).
+> That is mandatory: the game runs on Java 8, and Forge's bundled ASM cannot handle newer bytecode
+> (it fails with `IllegalArgumentException` / `NoClassDefFoundError`).
+
+### 5. Installation
+
+1. Download `Yes-Steve-Model-Unofficial-1.0.1-v3.jar` from [Releases](../../releases)
+   (or use the identical file under `dist/` in this repository);
+2. Drop it into `.minecraft/mods/`;
+3. Launch the game. Model files go into the instance's `config/ysmu/custom/` directory.
+
+### 6. Build notes (important)
+
+**This repository currently cannot be built with its Gradle configuration as committed.** The cause
+is unrelated to the code — the upstream toolchain changed:
+
+- The pinned **RetroFuturaGradle `1.3.35` has been removed** from the GTNH repository and every
+  mirror checked;
+- The `2.0.3` / `2.0.4` versions that remain are compiled for **Java 25 (class major 69)**, which
+  Gradle 8.7 cannot process; they need Gradle 9 plus an RFG 2.x API migration.
+
+The jar in `dist/` was therefore produced by **targeted compilation and repackaging**: starting from
+the official release jar, the changed class (`YesModelUtils`) and the new `com.fox.ysmu.ysm` package
+are recompiled and written back into the jar together with a pure-Java Zstd decoder.
+
+Restoring a full build requires bumping RFG to a version that still exists and adapting to its API
+changes.
+
+New dependency:
+
+```
+io.airlift:aircompressor:0.27   // pure-Java Zstandard decoder, Apache-2.0, no native code, no runtime deps
+```
+
+### 7. Changes in this branch
+
+- New `com.fox.ysmu.ysm` package:
+  `YsmCityHash64`, `YsmXChaCha20`, `YsmMt19937_64`, `YsmZstd`, `YsmZstdCodec`,
+  `YsmV3Crypto`, `YsmByteReader`, `YsmV3Parser`
+- `YesModelUtils.input()` now detects and dispatches v3 files (v1/v2 behaviour unchanged)
+- 17 geckolib POJOs: Jackson → Gson
+- `gradle/scripts/dependencies.gradle`: removed jackson-databind, added aircompressor
+
+### 8. Verification
+
+- End-to-end decryption of a real v3 model (`<crypto> 3`, `<format> 1`, 182,621 bytes):
+  integrity check → decryption → decompression → parsing;
+- The decoded `info.json` (name / authors / license / free flag) matches the model's own header text;
+- The texture dimensions declared by the decoded geometry match the PNG that was actually produced;
+- The produced `main.json` / `arm.json` parse through the mod's own `Converter.fromJsonString()`
+  and survive a serialization round-trip;
+- Verified on the **exact Java 8 runtime the game uses** (1.8.0_51); all 483 classes in the jar are
+  class major 52.
+
+### 9. License and credits
+
+- This repository keeps the upstream MIT license (see `LICENSE.md`);
+- The original Yes Steve Model authors and the model creators;
+- The reference implementation for YSGP v3 decryption comes from the YSMParser tool provided by the
+  original author.
