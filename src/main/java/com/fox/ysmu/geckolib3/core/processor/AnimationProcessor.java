@@ -9,6 +9,7 @@ import org.apache.commons.lang3.tuple.Pair;
 
 import com.google.common.collect.Maps;
 
+import com.fox.ysmu.compat.OptiFineHelper;
 import com.fox.ysmu.geckolib3.core.IAnimatable;
 import com.fox.ysmu.geckolib3.core.IAnimatableModel;
 import com.fox.ysmu.geckolib3.core.controller.AnimationController;
@@ -34,6 +35,14 @@ public class AnimationProcessor<T extends IAnimatable> {
 
     public void tickAnimation(IAnimatable entity, Integer uniqueID, double seekTime, AnimationEvent event,
         MolangParser parser, boolean crashWhenCantFindBone) {
+        // OptiFine fills its shadow map by rendering entities a second time. Solving the animation
+        // again for that pass advances the controllers' per-frame state (time offset, transition
+        // progress, ...) twice within one frame, which leaves the skeleton at a pose belonging to a
+        // different point in time - visible as bones at impossible angles, e.g. the head sinking into
+        // the chest. Skip the shadow pass and reuse the bones solved for the main pass.
+        if (OptiFineHelper.isShadowPass()) {
+            return;
+        }
         if (seekTime != animatedEntities.getOrDefault(uniqueID, 0.0)) {
             animatedEntities.put(uniqueID, seekTime);
         } else {

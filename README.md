@@ -136,6 +136,11 @@ net.burningtnt.webp (SimpleWEBP)    // 源码内置：纯 Java WebP(VP8L) 解码
   - **WebP(VP8L) 贴图转码为 PNG** —— 游戏运行的 Java 8 其 `ImageIO` 没有 WebP 解码器；
 - `YsmFormat` / `EncryptTools` 的贴图表改为**保序**（`LinkedHashMap`），
   使「第一张贴图」即默认贴图由文件顺序决定，而不是 HashMap 的随机顺序
+- **OptiFine 光影兼容修复**：OptiFine 为生成阴影贴图会**把实体再渲染一遍**，于是动画在同一个渲染帧内被
+  求解两次、动画控制器的每帧状态（时间轴偏移 / 过渡进度）被推进两次，骨骼就停在了不属于当前时刻的姿态 ——
+  表现为**骨骼角度不合理、头能穿进身体**。现在通过反射检测 `net.optifine.shaders.Shaders.isShadowPass`，
+  阴影通道**跳过动画求解**（沿用主通道的姿态），既修好问题又保留 YSM 模型的阴影形状。
+  未安装 OptiFine、或装了但没开光影时，行为**完全不变**。
 - 17 个 geckolib POJO：Jackson → Gson
 - `gradle/scripts/dependencies.gradle`：移除 jackson-databind，新增 aircompressor
 
@@ -316,6 +321,14 @@ net.burningtnt.webp (SimpleWEBP)    // vendored source: pure-Java WebP (VP8L) de
     WebP support in `ImageIO`.
 - The texture maps in `YsmFormat` / `EncryptTools` are now **order-preserving** (`LinkedHashMap`), so
   the first texture of the package — the default — is chosen by file order instead of HashMap order.
+- **OptiFine shader compatibility fix**: to fill its shadow map OptiFine renders entities a second
+  time, so the animation was solved twice within one render frame and the controllers' per-frame
+  state (time offset, transition progress) was advanced twice, leaving the skeleton at a pose that
+  belongs to a different point in time — visible as bones at impossible angles, e.g. the head sinking
+  into the chest. The shadow pass is now detected via reflection on
+  `net.optifine.shaders.Shaders.isShadowPass` and the animation solve is skipped there (the bones
+  solved for the main pass are reused), which fixes the pose while keeping the model's shadow shape.
+  Without OptiFine, or with shaders disabled, behaviour is completely unchanged.
 - 17 geckolib POJOs: Jackson → Gson
 - `gradle/scripts/dependencies.gradle`: removed jackson-databind, added aircompressor
 
