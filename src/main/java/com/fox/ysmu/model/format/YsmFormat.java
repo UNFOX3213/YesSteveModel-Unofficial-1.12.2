@@ -91,7 +91,10 @@ public final class YsmFormat {
         model.put("main", getBytes(data, MAIN_MODEL_FILE_NAME));
         model.put("arm", getBytes(data, ARM_MODEL_FILE_NAME));
 
-        Map<String, byte[]> texture = Maps.newHashMap();
+        // Order matters: ClientModelManager registers these in iteration order and the GUI picks
+        // index 0 as the model's default texture, so a linked map keeps the package's own order
+        // (base texture first) instead of letting HashMap ordering decide.
+        Map<String, byte[]> texture = Maps.newLinkedHashMap();
         data.forEach((name, textureData) -> {
             if (name.endsWith(".png")) {
                 texture.put(name, textureData);

@@ -107,15 +107,17 @@ NoClassDefFoundError: com/fasterxml/jackson/databind/ObjectMapper
   需要 Gradle 9 + RFG 2.x 的 API 迁移。
 
 因此 `dist/` 里的成品 jar 是采用**定向编译 + 打包**方式产出的：
-以官方发布的 jar 为基底，重新编译被改动的类（`YesModelUtils`）与新增的 `com.fox.ysmu.ysm` 包，
-连同纯 Java 的 Zstd 解码器一起写回 jar。
+以官方发布的 jar 为基底，重新编译被改动的类（`YesModelUtils`、`YsmFormat`、`EncryptTools`）
+与新增的 `com.fox.ysmu.ysm` 包，连同内置的第三方解码器一起写回 jar。
 
 若要恢复完整构建流程，需要先把 RFG 升级到可用版本并适配其 API 变化。
 
-新增依赖：
+依赖：
 
 ```
-io.airlift:aircompressor:0.27   // 纯 Java Zstandard 解码器，Apache-2.0，无本地库、无运行时依赖
+io.airlift:aircompressor:0.27       // Maven 依赖：纯 Java Zstandard 解码器，Apache-2.0
+net.burningtnt.webp (SimpleWEBP)    // 源码内置：纯 Java WebP(VP8L) 解码器，Apache-2.0
+                                    //   说明与许可证见 third-party/
 ```
 
 ### 七、本次改动清单
@@ -126,23 +128,35 @@ io.airlift:aircompressor:0.27   // 纯 Java Zstandard 解码器，Apache-2.0，�
 - v3 的**三种二进制布局全部实现**：legacyV1（`<format> < 4`）、legacyV15（`4–15`）、modern（`> 15`），
   含动画控制器、声音、函数、语言、载具/投掷物子模型、GUI 背景与头像等区块
 - `YesModelUtils.input()` 增加 v3 识别与分发（v1/v2 行为不变）
+- **贴图处理修正**（这三处都会表现为「白模」）：
+  - 只输出 1.12.2 渲染器真正使用的贴图，不再输出头像、法线/高光图、GUI 背景与载具/投掷物贴图 ——
+    它们原本会被当作「模型贴图」参与默认贴图的竞争；
+  - 贴图名按 `ResourceLocation` 允许的字符集规范化：含大写、空格或中文时构造函数会抛异常，
+    导致该模型**所有贴图都注册不上**；
+  - **WebP(VP8L) 贴图转码为 PNG** —— 游戏运行的 Java 8 其 `ImageIO` 没有 WebP 解码器；
+- `YsmFormat` / `EncryptTools` 的贴图表改为**保序**（`LinkedHashMap`），
+  使「第一张贴图」即默认贴图由文件顺序决定，而不是 HashMap 的随机顺序
 - 17 个 geckolib POJO：Jackson → Gson
 - `gradle/scripts/dependencies.gradle`：移除 jackson-databind，新增 aircompressor
 
 ### 八、验证情况
 
-在 **149 个真实模型文件**（来自两个模型目录）上做了全量扫描：
+在 **153 个真实模型文件**（来自两个模型目录）上做了全量扫描：
 
 | `<format>` | 布局 | 样本数 | 结果 |
 |---|---|---|---|
 | 1 | legacyV1 | 10 | ✅ 全部成功 |
-| 4 / 9 / 15 | legacyV15 | 82 | ✅ 全部成功 |
+| 4 / 9 / 15 | legacyV15 | 86 | ✅ 全部成功 |
 | 26 / 28 / 31 | modern | 51 | ✅ 全部成功 |
 | — | 旧版 v1/v2（非 v3） | 6 | ✅ 被正确拒绝，交由旧路径处理 |
 
 具体验证手段：
 
-- **全量解码**：143 个 v3 文件全部成功，每个都产出 `main.json` + `arm.json`，且产出的 JSON 全部可被解析；
+- **全量解码**：147 个 v3 文件全部成功，每个都产出 `main.json` + `arm.json`，且产出的 JSON 全部可被解析；
+- **WebP 解码器逐像素验证**：内置的 SimpleWEBP 用它自带的 **41 组 webp/png 测试图对**逐像素比对，
+  **41/41 通过**（唯一差异是全透明像素的 RGB 值，alpha 完全一致，视觉上无意义）；
+- **贴图正确性**：逐一确认受影响的模型其默认贴图已变为正确的基础贴图（此前会选中箭矢/马/头像贴图），
+  所有输出贴图名均符合 `ResourceLocation` 规则，且解出的图像经像素统计确认为真实贴图而非空白；
 - **元数据交叉校验（独立证据）**：文件头里有**明文**自述信息，解出的 `ysm.json` 里有**解密后二进制**中的同一信息，两者在 name / license / free 上完全一致（覆盖 format 4/15/26/28/31）；
 - **走 mod 自身代码路径**：用 mod 的 `Converter.fromJsonString()` 解析产出的 `main.json`，各 format 样本（骨骼 100–1175 根）全部通过并完成序列化往返；
 - **Java 8 实测**：在**游戏实际使用的 Java 8 运行时**（1.8.0_51）上，仅用「新 jar + gson 2.8.0」跑通以上全部验证；jar 内 483 个 class 均为 class major 52。
@@ -267,16 +281,19 @@ is unrelated to the code — the upstream toolchain changed:
   Gradle 8.7 cannot process; they need Gradle 9 plus an RFG 2.x API migration.
 
 The jar in `dist/` was therefore produced by **targeted compilation and repackaging**: starting from
-the official release jar, the changed class (`YesModelUtils`) and the new `com.fox.ysmu.ysm` package
-are recompiled and written back into the jar together with a pure-Java Zstd decoder.
+the official release jar, the changed classes (`YesModelUtils`, `YsmFormat`, `EncryptTools`) and the
+new `com.fox.ysmu.ysm` package are recompiled and written back into the jar together with the bundled
+third-party decoders.
 
 Restoring a full build requires bumping RFG to a version that still exists and adapting to its API
 changes.
 
-New dependency:
+Dependencies:
 
 ```
-io.airlift:aircompressor:0.27   // pure-Java Zstandard decoder, Apache-2.0, no native code, no runtime deps
+io.airlift:aircompressor:0.27       // Maven dependency: pure-Java Zstandard decoder, Apache-2.0
+net.burningtnt.webp (SimpleWEBP)    // vendored source: pure-Java WebP (VP8L) decoder, Apache-2.0
+                                    //   see third-party/ for the notice and licences
 ```
 
 ### 7. Changes in this branch
@@ -288,24 +305,42 @@ io.airlift:aircompressor:0.27   // pure-Java Zstandard decoder, Apache-2.0, no n
   modern (`> 15`), including animation controllers, sounds, functions, languages,
   vehicle/projectile sub-models, GUI backgrounds and avatars
 - `YesModelUtils.input()` now detects and dispatches v3 files (v1/v2 behaviour unchanged)
+- **Texture handling fixes** (each of these showed up as an untextured "white model"):
+  - only textures the 1.12.2 renderer actually uses are emitted; avatars, normal/specular maps, GUI
+    backgrounds and vehicle/projectile textures are no longer emitted, because every `.png` reaching
+    the output competes to become the model's default texture;
+  - texture names are normalised to the character set `ResourceLocation` accepts — an uppercase
+    letter, a space or a CJK character makes its constructor throw, which aborts texture
+    registration for the whole model;
+  - **WebP (VP8L) textures are transcoded to PNG**, because the Java 8 runtime the game uses has no
+    WebP support in `ImageIO`.
+- The texture maps in `YsmFormat` / `EncryptTools` are now **order-preserving** (`LinkedHashMap`), so
+  the first texture of the package — the default — is chosen by file order instead of HashMap order.
 - 17 geckolib POJOs: Jackson → Gson
 - `gradle/scripts/dependencies.gradle`: removed jackson-databind, added aircompressor
 
 ### 8. Verification
 
-A full sweep was run over **149 real model files** from two model directories:
+A full sweep was run over **153 real model files** from two model directories:
 
 | `<format>` | Layout | Files | Result |
 |---|---|---|---|
 | 1 | legacyV1 | 10 | ✅ all decoded |
-| 4 / 9 / 15 | legacyV15 | 82 | ✅ all decoded |
+| 4 / 9 / 15 | legacyV15 | 86 | ✅ all decoded |
 | 26 / 28 / 31 | modern | 51 | ✅ all decoded |
 | — | legacy v1/v2 (not v3) | 6 | ✅ correctly rejected, left to the legacy path |
 
 What was checked:
 
-- **Bulk decode**: all 143 v3 files succeeded, each producing `main.json` + `arm.json`, with every
+- **Bulk decode**: all 147 v3 files succeeded, each producing `main.json` + `arm.json`, with every
   emitted JSON parsing cleanly;
+- **WebP decoder, pixel-exact**: the bundled SimpleWEBP decoder was checked against its own
+  **41 webp/png reference pairs** — **41/41 match**, the only differences being RGB values under
+  fully transparent pixels (alpha itself matched exactly, so nothing visible differs);
+- **Texture correctness**: for every affected model the texture the mod now selects as the default
+  is the correct base texture (previously an arrow / horse / avatar image could win), every emitted
+  texture name is a valid `ResourceLocation` path, and the decoded images were checked by pixel
+  statistics to be real textures rather than blank;
 - **Metadata cross-check (independent evidence)**: the v3 header carries the package metadata in
   **plain text**, while the decoded `ysm.json` carries the same metadata from the **encrypted
   binary body**; the two agree on name / license / free (covering formats 4/15/26/28/31);

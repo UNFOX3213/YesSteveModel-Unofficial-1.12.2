@@ -252,7 +252,8 @@ public final class EncryptTools {
 
     @SuppressWarnings("all")
     private static Map<String, byte[]> readMapData(ByteArrayInputStream tmp, Map<String, Integer> modelMapDataInfo) throws IOException {
-        Map<String, byte[]> output = Maps.newHashMap();
+        // Linked: the entry order decides which texture the model uses by default.
+        Map<String, byte[]> output = Maps.newLinkedHashMap();
         for (String name : modelMapDataInfo.keySet()) {
             int size = modelMapDataInfo.get(name);
             byte[] sizeBytes = new byte[size];
@@ -263,7 +264,8 @@ public final class EncryptTools {
     }
 
     private static Map<String, Integer> readMapDataInfo(ByteArrayInputStream tmp) throws IOException {
-        Map<String, Integer> mapDataInfo = Maps.newHashMap();
+        // Linked: preserved on read so texture order survives the cache round-trip.
+        Map<String, Integer> mapDataInfo = Maps.newLinkedHashMap();
         int modelCount = readInt(tmp);
         for (int i = 0; i < modelCount; i++) {
             String name = readString(tmp);

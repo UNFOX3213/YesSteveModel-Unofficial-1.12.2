@@ -211,7 +211,8 @@ public final class YsmV3Parser {
         long textureCount = r.readVarint();
         for (long i = 0; i < textureCount; i++) {
             String textureName = r.readString();
-            if ("/ARROW\\".equals(textureName)) {
+            boolean isArrow = "/ARROW\\".equals(textureName);
+            if (isArrow) {
                 textureName = "arrow";
             }
             if (format < 4) {
@@ -220,7 +221,12 @@ public final class YsmV3Parser {
             byte[] rgba = r.readByteSequence();
             int width = (int) r.readVarint();
             int height = (int) r.readVarint();
-            outputs.put(pngName(textureName), encodeRgbaToPng(rgba, width, height));
+            // The 1.12.2 mod has no arrow model, so keep only player textures. Everything that
+            // reaches the output under a ".png" key becomes a candidate for the model's default
+            // texture, so unrelated images must not be emitted here.
+            if (!isArrow) {
+                putTexture(textureName, encodeRgbaToPng(rgba, width, height));
+            }
         }
 
         // The trailing id->hash tables are consumed for completeness; the hash is only used to
@@ -281,6 +287,35 @@ public final class YsmV3Parser {
         return textureName + ".png";
     }
 
+    /**
+     * Adds a player texture to the output.
+     * <p>
+     * The mod turns every {@code .png} key into {@code new ResourceLocation(ns, modelId + "/" + key)},
+     * and Minecraft 1.12.2 only accepts {@code [a-z0-9/._-]} in a resource path. A name with an
+     * uppercase letter, a space or a non-ASCII character makes that constructor throw, which aborts
+     * texture registration for the whole model and renders it untextured ("white model").
+     */
+    private void putTexture(String rawName, byte[] data) {
+        outputs.put(safeResourcePath(pngName(rawName)), data);
+    }
+
+    /** Lowercases and replaces anything outside {@code [a-z0-9/._-]} so the name is usable as a path. */
+    private static String safeResourcePath(String name) {
+        StringBuilder sb = new StringBuilder(name.length());
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c == '_' || c == '-' || c == '.' || c == '/'
+                    || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                sb.append(c);
+            } else if (c >= 'A' && c <= 'Z') {
+                sb.append(Character.toLowerCase(c));
+            } else {
+                sb.append('_');
+            }
+        }
+        return sb.toString();
+    }
+
     // ------------------------------------------------------------------ legacyV15 layout (format 4..15)
 
     private void deserializeLegacyV15(YsmByteReader r) throws IOException {
@@ -327,23 +362,27 @@ public final class YsmV3Parser {
         long textureCount = r.readVarint();
         for (long i = 0; i < textureCount; i++) {
             String textureName = r.readString();
-            if ("/ARROW\\".equals(textureName)) {
+            boolean isArrow = "/ARROW\\".equals(textureName);
+            if (isArrow) {
                 textureName = "arrow";
             }
             // legacyV15 stores raw RGBA and expects the reader to encode a PNG.
             byte[] rgba = r.readByteSequence();
             int width = (int) r.readVarint();
             int height = (int) r.readVarint();
-            outputs.put(pngName(textureName), encodeRgbaToPng(rgba, width, height));
+            if (!isArrow) {
+                putTexture(textureName, encodeRgbaToPng(rgba, width, height));
+            }
 
             long subTextureCount = r.readVarint();
             for (long j = 0; j < subTextureCount; j++) {
-                int specularType = (int) r.readVarint();
-                byte[] subRgba = r.readByteSequence();
-                int subWidth = (int) r.readVarint();
-                int subHeight = (int) r.readVarint();
-                outputs.put(pngName(textureName + specularSuffix(specularType)),
-                        encodeRgbaToPng(subRgba, subWidth, subHeight));
+                r.readVarint(); // specular type: normal / specular render layer
+                r.readByteSequence();
+                r.readVarint(); // width
+                r.readVarint(); // height
+                // Normal/specular maps are not used by the 1.12.2 renderer, so they are consumed
+                // but deliberately not emitted: emitting them would let them be picked as the
+                // model's default texture.
             }
         }
 
@@ -358,11 +397,13 @@ public final class YsmV3Parser {
 
         long extraTextureCount = r.readVarint();
         for (long i = 0; i < extraTextureCount; i++) {
-            String textureName = r.readString();
-            byte[] rgba = r.readByteSequence();
-            int width = (int) r.readVarint();
-            int height = (int) r.readVarint();
-            outputs.put("avatar/" + pngName(textureName), encodeRgbaToPng(rgba, width, height));
+            // Avatar portraits: consumed but not emitted. The 1.12.2 mod has no avatar support, and
+            // avatar names are frequently not valid ResourceLocation paths (uppercase / CJK), which
+            // would make texture registration throw and leave the whole model untextured.
+            r.readString();
+            r.readByteSequence();
+            r.readVarint();
+            r.readVarint();
         }
 
         long modelTable = r.readVarint();
@@ -389,16 +430,6 @@ public final class YsmV3Parser {
         }
 
         parseYsmJson(r);
-    }
-
-    private static String specularSuffix(int specularType) {
-        if (specularType == 1) {
-            return "_normal";
-        }
-        if (specularType == 2) {
-            return "_specular";
-        }
-        return "_special";
     }
 
     /** Animation id -> name for the legacyV15 / modern layouts (differs from legacyV1 for 11/13). */
@@ -507,20 +538,16 @@ public final class YsmV3Parser {
             controller = parseAnimationControllers(r);
         }
 
-        byte[] basicTexture = parseSpecialImage(r);
+        parseSpecialImage(r); // base texture: not used by the 1.12.2 renderer
         r.readVarint(); // uv width
         r.readVarint(); // uv height
         r.readVarint(); // uv image format
         r.readVarint(); // uv unknown (usually 1)
 
-        java.util.List<String> subSuffixes = new ArrayList<>();
-        java.util.List<byte[]> subTextures = new ArrayList<>();
         long subTextureCount = r.readVarint();
         for (long i = 0; i < subTextureCount; i++) {
-            int specularType = (int) r.readVarint();
-            byte[] subTexture = parseSpecialImage(r);
-            subSuffixes.add(specularType == 1 ? "normal" : "specular");
-            subTextures.add(subTexture);
+            r.readVarint(); // specular type
+            parseSpecialImage(r);
             r.readVarint(); // width
             r.readVarint(); // height
             r.readVarint(); // image format
@@ -532,30 +559,31 @@ public final class YsmV3Parser {
         if (format > 26) {
             long subModels = r.readVarint();
             for (long j = 0; j < subModels; j++) {
-                storeSubEntity(r.readString(), categoryName, model, basicTexture, subSuffixes, subTextures,
-                        anim, hasController, controller);
+                storeSubEntity(r.readString(), categoryName, model, anim, hasController, controller);
             }
             return;
         }
 
-        storeSubEntity(subModuleName, categoryName, model, basicTexture, subSuffixes, subTextures,
-                anim, hasController, controller);
+        storeSubEntity(subModuleName, categoryName, model, anim, hasController, controller);
     }
 
-    private void storeSubEntity(String rawName, String categoryName, byte[] model, byte[] basicTexture,
-                                java.util.List<String> subSuffixes, java.util.List<byte[]> subTextures,
+    /**
+     * Sub-entity (vehicle / projectile) models are kept for completeness, but their textures are
+     * deliberately dropped: the 1.12.2 mod only renders the player's main/arm models, and every
+     * {@code .png} reaching the output becomes a candidate for the player's default texture.
+     */
+    private void storeSubEntity(String rawName, String categoryName, byte[] model,
                                 byte[] anim, boolean hasController, byte[] controller) {
         String name = rawName;
-        int colon = name.indexOf("minecraft:");
+        int colon = name.indexOf(':');
         if (colon >= 0) {
-            name = name.substring(name.indexOf(':') + 1);
+            name = name.substring(colon + 1);
+        }
+        if ("main".equals(name) || "arm".equals(name)) {
+            return; // never shadow the player's own models
         }
 
         outputs.put(name + MODEL_EXT, model);
-        for (int i = 0; i < subSuffixes.size(); i++) {
-            outputs.put(pngName(name + "_" + subSuffixes.get(i)), subTextures.get(i));
-        }
-        outputs.put(pngName(name), basicTexture);
         if (anim != null) {
             outputs.put(categoryName + "/" + name + ANIM_EXT, anim);
         }
@@ -721,31 +749,71 @@ public final class YsmV3Parser {
         return root.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
     }
 
-    /** Modern-layout texture table: the payload is already an encoded image, so it passes through. */
+    /** Modern-layout texture table: the payload is an encoded image that may need transcoding. */
     private void parseTextureFiles(YsmByteReader r) throws IOException {
         long count = r.readVarint();
         for (long i = 0; i < count; i++) {
             String name = r.readString();
             r.readString(); // hash
             byte[] imageData = r.readByteSequence();
-            r.readVarint(); // width
-            r.readVarint(); // height
-            r.readVarint(); // image format
+            int declaredWidth = (int) r.readVarint();
+            int declaredHeight = (int) r.readVarint();
+            r.readVarint(); // image format code (1=BMP, 2=PNG, 3=JPEG, 4=WEBP, 5=AVIF)
             r.readVarint(); // unknown flag
 
             long subTextureCount = r.readVarint();
             for (long j = 0; j < subTextureCount; j++) {
-                int specularType = (int) r.readVarint();
-                byte[] subImage = parseSpecialImage(r);
-                outputs.put(pngName(name + specularSuffix(specularType)), subImage);
+                r.readVarint(); // specular type: normal / specular render layer
+                parseSpecialImage(r);
                 r.readVarint(); // width
                 r.readVarint(); // height
                 r.readVarint(); // image format
                 r.readVarint(); // unknown flag
             }
 
-            outputs.put(pngName(name), imageData);
+            putTexture(name, toModReadableImage(name, imageData, declaredWidth, declaredHeight));
         }
+    }
+
+    /**
+     * Makes a stored texture readable by the mod's loader.
+     * <p>
+     * {@code OuterFileTexture} decodes textures with {@code ImageIO.read}, and the Java 8 runtime
+     * the game uses has no WebP support. YSGP v3 packages may store textures as WebP (VP8L), so a
+     * WebP blob is transcoded to PNG here; everything ImageIO already understands passes through.
+     *
+     * @throws IOException if the image cannot be made readable
+     */
+    private static byte[] toModReadableImage(String name, byte[] data, int declaredWidth, int declaredHeight)
+            throws IOException {
+        if (data.length >= 8 && (data[0] & 0xFF) == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G') {
+            return data;
+        }
+        if (data.length >= 3 && (data[0] & 0xFF) == 0xFF && (data[1] & 0xFF) == 0xD8) {
+            return data; // JPEG
+        }
+        if (data.length >= 2 && data[0] == 'B' && data[1] == 'M') {
+            return data; // BMP
+        }
+        if (data.length >= 12 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
+                && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P') {
+            java.awt.image.BufferedImage image;
+            try (java.io.InputStream in = new java.io.ByteArrayInputStream(data)) {
+                image = net.burningtnt.webp.awt.AWTImageLoader.decode(in);
+            }
+            if (declaredWidth > 0 && declaredHeight > 0
+                    && (image.getWidth() != declaredWidth || image.getHeight() != declaredHeight)) {
+                throw new IOException("WebP texture " + name + " decoded to " + image.getWidth() + "x"
+                        + image.getHeight() + " but the package declares " + declaredWidth + "x" + declaredHeight);
+            }
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            if (!javax.imageio.ImageIO.write(image, "png", out)) {
+                throw new IOException("No PNG encoder available for WebP texture " + name);
+            }
+            return out.toByteArray();
+        }
+        // Unknown container: hand it through and let the mod's loader decide.
+        return data;
     }
 
     private byte[] parseSpecialImage(YsmByteReader r) throws IOException {
@@ -925,8 +993,9 @@ public final class YsmV3Parser {
 
             long avatarCount = r.readVarint();
             for (long i = 0; i < avatarCount; i++) {
-                String avatarName = r.readString();
-                outputs.put("avatar/" + pngName(avatarName), r.readByteSequence());
+                // Avatar portraits: consumed but not emitted (see the legacyV15 note above).
+                r.readString();
+                r.readByteSequence();
                 r.readVarint(); // width
                 r.readVarint(); // height
                 r.readVarint(); // image format
@@ -948,9 +1017,9 @@ public final class YsmV3Parser {
         if (!guiForeground.isEmpty() || !guiBackground.isEmpty()) {
             long backgroundCount = r.readVarint();
             for (long i = 0; i < backgroundCount; i++) {
-                String name = r.readString();
-                byte[] data = r.readByteSequence();
-                outputs.put(pngName(name), data);
+                // GUI images: consumed but not emitted (not model textures).
+                r.readString();
+                r.readByteSequence();
                 r.readVarint(); // width
                 r.readVarint(); // height
                 r.readVarint(); // image format

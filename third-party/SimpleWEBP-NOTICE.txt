@@ -1,0 +1,16 @@
+This project bundles source from SimpleWEBP.
+
+  Project : SimpleWEBP - https://github.com/burningtnt/SimpleWEBP
+  Author  : Burning_TNT
+  License : Apache License 2.0 (see SimpleWEBP-LICENSE.txt)
+  Version : master @ 2024-01-18
+  Files   : src/main/java/net/burningtnt/webp/**  (copied verbatim)
+
+Why it is bundled:
+  The YSGP v3 "modern" layout can store model textures as WebP (VP8L) images.
+  Minecraft 1.12.2 runs on Java 8, whose bundled ImageIO has no WebP decoder, so
+  those textures would fail to load and the model would render untextured.
+  SimpleWEBP is a zero-dependency, pure-Java VP8L decoder, which keeps the mod
+  free of native libraries.
+
+Modifications: none. The upstream files are copied unmodified.
