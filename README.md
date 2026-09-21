@@ -112,6 +112,9 @@ NoClassDefFoundError: com/fasterxml/jackson/databind/ObjectMapper
 ./tools/build/build.ps1 -JdkHome 'C:\jdk-17' -LibsDir 'C:\Users\me\.minecraft\libraries'
 ```
 
+> 若系统禁用了脚本执行（Windows 默认如此），改用
+> `powershell -NoProfile -ExecutionPolicy Bypass -File tools/build/build.ps1 -JdkHome ... -LibsDir ...`。
+
 `-JdkHome` / `-LibsDir` 可省略（脚本会自行探测，或读取 `JAVA17_HOME` / `MINECRAFT_LIBRARIES`）。
 `-LibsDir` 需包含 1.12.2 实际使用的这些库：guava 21.0、commons-lang3 3.5、jsr305 3.0.2、
 fastutil 7.1.0、gson 2.8.0、commons-io 2.5、log4j-api 2.8.1 —— **不联网下载**。
@@ -314,6 +317,9 @@ repository:
 ```powershell
 ./tools/build/build.ps1 -JdkHome 'C:\jdk-17' -LibsDir 'C:\Users\me\.minecraft\libraries'
 ```
+
+> If script execution is disabled (the default on many Windows installs), use
+> `powershell -NoProfile -ExecutionPolicy Bypass -File tools/build/build.ps1 ...`.
 
 Both arguments are optional if `JAVA17_HOME` / `MINECRAFT_LIBRARIES` are set or the paths are where
 the script expects them. `LibsDir` needs the 1.12.2 versions of guava 21.0, commons-lang3 3.5,

@@ -12,6 +12,14 @@ recompile the classes that live entirely in this repository, and write them back
 ./build.ps1 -JdkHome 'C:\jdk-17' -LibsDir 'C:\Users\me\.minecraft\libraries'
 ```
 
+If script execution is disabled on your system (the default on many Windows installs), run it through
+an explicit bypass instead:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/build/build.ps1 `
+    -JdkHome 'C:\jdk-17' -LibsDir 'C:\Users\me\.minecraft\libraries'
+```
+
 Both arguments are optional if `JAVA17_HOME` / `MINECRAFT_LIBRARIES` are set, or if the JDK and
 Minecraft libraries sit in the usual places. The output defaults to
 `build/Yes-Steve-Model-Unofficial-1.0.1-v3.jar`.
