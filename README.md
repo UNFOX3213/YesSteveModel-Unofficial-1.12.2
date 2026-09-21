@@ -136,11 +136,16 @@ net.burningtnt.webp (SimpleWEBP)    // 源码内置：纯 Java WebP(VP8L) 解码
   - **WebP(VP8L) 贴图转码为 PNG** —— 游戏运行的 Java 8 其 `ImageIO` 没有 WebP 解码器；
 - `YsmFormat` / `EncryptTools` 的贴图表改为**保序**（`LinkedHashMap`），
   使「第一张贴图」即默认贴图由文件顺序决定，而不是 HashMap 的随机顺序
-- **OptiFine 光影兼容修复**：OptiFine 为生成阴影贴图会**把实体再渲染一遍**，于是动画在同一个渲染帧内被
-  求解两次、动画控制器的每帧状态（时间轴偏移 / 过渡进度）被推进两次，骨骼就停在了不属于当前时刻的姿态 ——
-  表现为**骨骼角度不合理、头能穿进身体**。现在通过反射检测 `net.optifine.shaders.Shaders.isShadowPass`，
-  阴影通道**跳过动画求解**（沿用主通道的姿态），既修好问题又保留 YSM 模型的阴影形状。
-  未安装 OptiFine、或装了但没开光影时，行为**完全不变**。
+- **OptiFine 光影下头部姿态错乱的修复**：开启光影后，OptiFine 为生成阴影贴图会把实体**再渲染一遍**，
+  同一帧里模型于是被绘制多次。而 geckolib 的 `AnimationProcessor.tickAnimation` 是按 `seekTime`
+  判断要不要重新求解的（`seekTime = manager.tick + timer.renderPartialTicks`，同一帧内是定值）：
+  **第二次绘制会整段跳过，骨骼根本不会被重新写回动画姿态**。
+  身体和四肢因此毫发无伤（第二次什么都没写），但 `CustomPlayerModel` 把玩家视角叠加到头部时用的是
+  **自增**（`head.rotationX += 视角`），于是头部被叠加了**双份**俯仰与转头，低头角度直接翻倍 ——
+  表现为**头埋进胸口**。而关闭光影只绘制一次，所以症状随之消失。
+  现在改为保存「尚未叠加视角的动画姿态」作为基准，每次绘制都用 `基准值 + 视角` 重新赋值：
+  绘制多少次结果都一致，并且始终使用最新的视角数据。
+  该修复**不依赖 OptiFine 检测**，对任何「一帧绘制多次」的情形同样成立；未开光影时行为**完全不变**。
 - 17 个 geckolib POJO：Jackson → Gson
 - `gradle/scripts/dependencies.gradle`：移除 jackson-databind，新增 aircompressor
 
@@ -164,7 +169,12 @@ net.burningtnt.webp (SimpleWEBP)    // 源码内置：纯 Java WebP(VP8L) 解码
   所有输出贴图名均符合 `ResourceLocation` 规则，且解出的图像经像素统计确认为真实贴图而非空白；
 - **元数据交叉校验（独立证据）**：文件头里有**明文**自述信息，解出的 `ysm.json` 里有**解密后二进制**中的同一信息，两者在 name / license / free 上完全一致（覆盖 format 4/15/26/28/31）；
 - **走 mod 自身代码路径**：用 mod 的 `Converter.fromJsonString()` 解析产出的 `main.json`，各 format 样本（骨骼 100–1175 根）全部通过并完成序列化往返；
-- **Java 8 实测**：在**游戏实际使用的 Java 8 运行时**（1.8.0_51）上，仅用「新 jar + gson 2.8.0」跑通以上全部验证；jar 内 483 个 class 均为 class major 52。
+- **Java 8 实测**：在**游戏实际使用的 Java 8 运行时**（1.8.0_51）上，仅用「新 jar + gson 2.8.0」跑通以上全部验证；jar 内 502 个 class 均为 class major 52。
+- **光影修复的行为验证**：把「同一帧绘制两次」的场景用反射直接喂给修复后的 `applyHeadLook`（阴影通道 +
+  主通道，两次 `seekTime` 相同）：修复后头部俯仰为 **基准 + 40° = 68.65°**，即只叠加了一份；
+  而未修复的自增写法在同一场景下得到 **基准 + 80° = 108.65°** —— 恰好翻倍，这正是「头埋进胸口」的来历。
+  另外还覆盖了同帧内绘制 5 次、两名玩家交错绘制、同帧内视角数据更新、以及下一帧动画重新求解后基准刷新
+  等情形，全部通过。
 
 旧的 v1/v2 文件会抛出明确的「不是 v3 文件」异常，并由 `YesModelUtils` 的原有分支处理，行为不变。
 
@@ -321,14 +331,19 @@ net.burningtnt.webp (SimpleWEBP)    // vendored source: pure-Java WebP (VP8L) de
     WebP support in `ImageIO`.
 - The texture maps in `YsmFormat` / `EncryptTools` are now **order-preserving** (`LinkedHashMap`), so
   the first texture of the package — the default — is chosen by file order instead of HashMap order.
-- **OptiFine shader compatibility fix**: to fill its shadow map OptiFine renders entities a second
-  time, so the animation was solved twice within one render frame and the controllers' per-frame
-  state (time offset, transition progress) was advanced twice, leaving the skeleton at a pose that
-  belongs to a different point in time — visible as bones at impossible angles, e.g. the head sinking
-  into the chest. The shadow pass is now detected via reflection on
-  `net.optifine.shaders.Shaders.isShadowPass` and the animation solve is skipped there (the bones
-  solved for the main pass are reused), which fixes the pose while keeping the model's shadow shape.
-  Without OptiFine, or with shaders disabled, behaviour is completely unchanged.
+- **Fix for the corrupted head pose with an OptiFine shader enabled**: with shaders on, OptiFine
+  renders entities a second time to fill its shadow map, so the model is drawn more than once per
+  frame. geckolib's `AnimationProcessor.tickAnimation` decides whether to re-solve from `seekTime`
+  (`manager.tick + timer.renderPartialTicks`, constant within one frame), so the **second draw
+  short-circuits and the bones are never written back to their animated pose**. Body and limbs are
+  unaffected (nothing is written on that pass), but the head look rotation in `CustomPlayerModel`
+  used to *add itself* to the current value (`head.rotationX += look`), so the head received the
+  pitch and yaw **twice** and the downward angle doubled — the head ended up buried in the chest.
+  Turning shaders off drew it once, which is why the symptom disappeared.
+  It now keeps the un-modified animated pose as a base and re-assigns `base + look` on every draw,
+  so any number of draws gives the same result and the latest look data is always used.
+  The fix involves **no OptiFine detection** and covers any "drawn more than once per frame" case;
+  behaviour with shaders off is completely unchanged.
 - 17 geckolib POJOs: Jackson → Gson
 - `gradle/scripts/dependencies.gradle`: removed jackson-databind, added aircompressor
 
@@ -360,8 +375,15 @@ What was checked:
 - **Through the mod's own code path**: the produced `main.json` parses via the mod's
   `Converter.fromJsonString()` and survives a round-trip for every format sampled (100–1175 bones);
 - **On Java 8**: all of the above ran on the **exact Java 8 runtime the game uses** (1.8.0_51) with
-  nothing but the new jar + gson 2.8.0 on the classpath; all 483 classes in the jar are class
+  nothing but the new jar + gson 2.8.0 on the classpath; all 502 classes in the jar are class
   major 52.
+- **Behavioural check of the shader fix**: the "one frame, drawn twice" situation was fed straight
+  into the fixed `applyHeadLook` through reflection (shadow pass + main pass, both with the same
+  `seekTime`). The fixed code ends up at **base + 40° = 68.65°**, i.e. exactly one look rotation,
+  while the old additive form lands on **base + 80° = 108.65°** — precisely doubled, which is where
+  "head buried in the chest" came from. Also covered: five draws in one frame, two players
+  interleaved, look data updated within the same frame, and the base being refreshed after the
+  animation is re-solved on the next frame. All passed.
 
 Legacy v1/v2 files raise an explicit "not a v3 file" error and are handled by the pre-existing
 `YesModelUtils` branch, unchanged.
