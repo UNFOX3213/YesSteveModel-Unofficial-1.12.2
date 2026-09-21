@@ -1,0 +1,3 @@
+# Classes that must NOT be present in the built jar even though the base jar still contains them.
+# Paths are relative to the jar root; use forward slashes.
+com/fox/ysmu/compat/OptiFineHelper.class

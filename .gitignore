@@ -1,4 +1,4 @@
-build
+/build
 output
 .idea
 *.iml
@@ -13,6 +13,8 @@ MDK.zip
 /.settings
 /eclipse
 *.txt
+!/third-party/*.txt
+!/tools/build/*.txt
 *.launch
 
 *.blend1

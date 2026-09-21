@@ -1,0 +1,15 @@
+# Classes that get recompiled and written back into the jar, relative to src/main/java.
+#
+#   path            compile the repository source as-is
+#   path=other      compile a down-levelled copy from tools/build/<other> instead
+#   dir:path        compile every .java under that directory
+#
+# Only classes that need nothing beyond what stubs/ provides can be listed here. Classes that are
+# already correct inside the base jar and are not being modified do not need to be listed at all.
+com/fox/ysmu/util/YesModelUtils.java
+com/fox/ysmu/model/format/YsmFormat.java
+com/fox/ysmu/data/EncryptTools.java
+com/fox/ysmu/geckolib3/core/processor/AnimationProcessor.java
+com/fox/ysmu/client/model/CustomPlayerModel.java=downlevel/CustomPlayerModel.java
+dir:com/fox/ysmu/ysm
+dir:net/burningtnt/webp

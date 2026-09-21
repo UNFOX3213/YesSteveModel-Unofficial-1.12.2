@@ -1,0 +1,13 @@
+# MCP method name -> SRG method name.
+#
+# The base jar is already remapped to SRG names, so every Minecraft method reference produced by a
+# recompiled class has to be remapped as well. Compiling against the MCP-named stubs in stubs/
+# yields MCP names, and one un-remapped name means a NoSuchMethodError at runtime. That is not
+# hypothetical: the first build of the shader fix called Minecraft.isGamePaused() and crashed.
+#
+# The check step reports exactly which names are still MCP-shaped; add them here. To find the SRG
+# name the jar already uses, read it off any remapped class in the base jar, e.g.
+#   javap -c -p -cp dist/Yes-Steve-Model-Unofficial-1.0.1-v3.jar \
+#         com.fox.ysmu.geckolib3.model.AnimatedGeoModel
+getMinecraft=func_71410_x
+isGamePaused=func_147113_T

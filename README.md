@@ -100,17 +100,29 @@ NoClassDefFoundError: com/fasterxml/jackson/databind/ObjectMapper
 
 ### 六、构建说明（重要）
 
-**目前本仓库无法直接用原样的 Gradle 配置构建**，原因与代码无关，而是上游工具链变了：
+**本仓库无法直接用原样的 Gradle 配置构建**，原因与代码无关，而是上游工具链变了：
 
 - `build.gradle` 里 pin 的 **RetroFuturaGradle `1.3.35` 已从 GTNH 仓库及各处镜像下架**；
 - 仓库现存的 `2.0.3` / `2.0.4` 均以 **Java 25 编译（class major 69）**，Gradle 8.7 无法处理，
   需要 Gradle 9 + RFG 2.x 的 API 迁移。
 
-因此 `dist/` 里的成品 jar 是采用**定向编译 + 打包**方式产出的：
-以官方发布的 jar 为基底，重新编译被改动的类（`YesModelUtils`、`YsmFormat`、`EncryptTools`）
-与新增的 `com.fox.ysmu.ysm` 包，连同内置的第三方解码器一起写回 jar。
+因此 `dist/` 里的成品 jar 采用**定向重编**产出，脚本已随仓库提供：
 
-若要恢复完整构建流程，需要先把 RFG 升级到可用版本并适配其 API 变化。
+```powershell
+./tools/build/build.ps1 -JdkHome 'C:\jdk-17' -LibsDir 'C:\Users\me\.minecraft\libraries'
+```
+
+`-JdkHome` / `-LibsDir` 可省略（脚本会自行探测，或读取 `JAVA17_HOME` / `MINECRAFT_LIBRARIES`）。
+`-LibsDir` 需包含 1.12.2 实际使用的这些库：guava 21.0、commons-lang3 3.5、jsr305 3.0.2、
+fastutil 7.1.0、gson 2.8.0、commons-io 2.5、log4j-api 2.8.1 —— **不联网下载**。
+
+**为什么必须做 SRG 重映射**：成品 jar 里的 Minecraft 引用是**已重映射**的 SRG 名
+（`Minecraft.func_71410_x()`、`Minecraft.func_147113_T()`），而源码写的是 MCP 名
+（`getMinecraft()`、`isGamePaused()`）。重编出来的类若直接写回 jar，编译期毫无异常，
+运行时却会 `NoSuchMethodError`。脚本因此在编译后用 `RemapTool check` 找出仍是 MCP 形态的引用、
+按 `srg-map.txt` 改写，并在**仍有残留时让构建直接失败**。
+
+详细说明、各部分作用与已知限制见 `tools/build/README.md`。
 
 依赖：
 
@@ -175,6 +187,7 @@ net.burningtnt.webp (SimpleWEBP)    // 源码内置：纯 Java WebP(VP8L) 解码
   而未修复的自增写法在同一场景下得到 **基准 + 80° = 108.65°** —— 恰好翻倍，这正是「头埋进胸口」的来历。
   另外还覆盖了同帧内绘制 5 次、两名玩家交错绘制、同帧内视角数据更新、以及下一帧动画重新求解后基准刷新
   等情形，全部通过。
+- **实机验证**：在整合包中**开启光影实测，头部姿态恢复正常**（此前头会埋进胸口）；关闭光影时行为与以往一致。
 
 旧的 v1/v2 文件会抛出明确的「不是 v3 文件」异常，并由 `YesModelUtils` 的原有分支处理，行为不变。
 
@@ -287,21 +300,33 @@ tracked by git and exists only as a local reference.
 
 ### 6. Build notes (important)
 
-**This repository currently cannot be built with its Gradle configuration as committed.** The cause
-is unrelated to the code — the upstream toolchain changed:
+**This repository cannot be built with its Gradle configuration as committed.** The cause is
+unrelated to the code — the upstream toolchain changed:
 
 - The pinned **RetroFuturaGradle `1.3.35` has been removed** from the GTNH repository and every
   mirror checked;
 - The `2.0.3` / `2.0.4` versions that remain are compiled for **Java 25 (class major 69)**, which
   Gradle 8.7 cannot process; they need Gradle 9 plus an RFG 2.x API migration.
 
-The jar in `dist/` was therefore produced by **targeted compilation and repackaging**: starting from
-the official release jar, the changed classes (`YesModelUtils`, `YsmFormat`, `EncryptTools`) and the
-new `com.fox.ysmu.ysm` package are recompiled and written back into the jar together with the bundled
-third-party decoders.
+The jar in `dist/` is therefore produced by a **targeted rebuild**, and the script ships with the
+repository:
 
-Restoring a full build requires bumping RFG to a version that still exists and adapting to its API
-changes.
+```powershell
+./tools/build/build.ps1 -JdkHome 'C:\jdk-17' -LibsDir 'C:\Users\me\.minecraft\libraries'
+```
+
+Both arguments are optional if `JAVA17_HOME` / `MINECRAFT_LIBRARIES` are set or the paths are where
+the script expects them. `LibsDir` needs the 1.12.2 versions of guava 21.0, commons-lang3 3.5,
+jsr305 3.0.2, fastutil 7.1.0, gson 2.8.0, commons-io 2.5 and log4j-api 2.8.1; nothing is downloaded.
+
+**Why the SRG remapping step is essential**: the shipped jar refers to Minecraft methods by their
+**SRG** names (`Minecraft.func_71410_x()`, `Minecraft.func_147113_T()`), while the sources use **MCP**
+names (`getMinecraft()`, `isGamePaused()`). A recompiled class written into the jar as-is links
+perfectly and then fails at runtime with `NoSuchMethodError`. The script therefore runs
+`RemapTool check` after compiling, rewrites whatever is still MCP-shaped according to `srg-map.txt`,
+and **fails the build if anything remains**.
+
+See `tools/build/README.md` for the details, what each file is for, and the known limits.
 
 Dependencies:
 
@@ -384,6 +409,8 @@ What was checked:
   "head buried in the chest" came from. Also covered: five draws in one frame, two players
   interleaved, look data updated within the same frame, and the base being refreshed after the
   animation is re-solved on the next frame. All passed.
+- **On real hardware**: with an OptiFine shader enabled the head now holds its correct pose in game
+  (it used to sink into the chest), and behaviour with shaders off is unchanged.
 
 Legacy v1/v2 files raise an explicit "not a v3 file" error and are handled by the pre-existing
 `YesModelUtils` branch, unchanged.
