@@ -10,15 +10,18 @@ All notable changes to this branch are recorded here. The format follows
 - **Support for model-embedded `animation_controllers`.** New-format `.ysm` models drive their
   locomotion from a Bedrock-style state machine and keep the real clips under custom (often
   non-English) names, leaving `walk` / `run` / `idle` as empty shells. The 1.12.2 port only triggers
-  on the hard-coded standard names from `AnimationRegister`, so such models played those empty shells
-  and showed no movement at all. `YsmV3Parser` now translates the state machine into
+  on the 19 standard names hard-coded in `AnimationRegister`, so such models played those empty shells
+  and showed no movement at all for any state whose clip lives under a custom name. `YsmV3Parser` now translates the state machine into
   "standard name -> actual animation" aliases while parsing, and copies the real clip into an empty
   standard slot: the initial state maps to `idle`, and a transition whose condition positively
   mentions `ctrl.X` maps `X` to the target state's first animation. Negated conditions such as
   `!ctrl.walk` are ignored, and `ctrl.sneak` does not match `ctrl.sneaking`. A slot that already
   carries bones is never overwritten and a model without a controller returns its bytes untouched,
-  so existing models are unaffected. Only the parser changed - it is free of Minecraft types, so it
-  can be recompiled and remapped without stubbing the client model classes.
+  so existing models are unaffected. The alias table covers all 19 names that `AnimationRegister`
+  registers - the locomotion set plus `death`, `sleep`, `attacked`, `swim_stand`, `elytra_fly` and the
+  riding names - so clips kept under custom names for those states are recovered as well. Only the
+  parser changed - it is free of Minecraft types, so it can be recompiled and remapped without
+  stubbing the client model classes.
 
 ### Fixed
 

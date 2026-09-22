@@ -84,7 +84,8 @@ v3 文件的整体结构：
 
 （`静止` 由 `initial_state` 指定；`ctrl.walk` 是移植版会提供的控制器变量。）
 
-而 1.12.2 移植版只认 `AnimationRegister` 里**硬编码的英文标准名**（`walk` / `run` / `idle` / …），
+而 1.12.2 移植版只认 `AnimationRegister` 里**硬编码的 19 个英文标准名**
+（`walk` / `run` / `idle` / `death` / `attacked` / …），
 这类模型的标准槽位**是空的**，于是它播放的是空壳动画 —— 表现为**走路、跑步完全没有动作**。
 （状态机数据其实一直被解析出来，只是**没有任何消费者**。）
 
@@ -333,8 +334,8 @@ drive them from a Bedrock-style `animation_controllers` state machine, for examp
 (`静止` is the state named by `initial_state`; `ctrl.walk` is a controller variable the port already
 supplies.)
 
-The 1.12.2 port, however, only triggers on the **hard-coded standard names** from `AnimationRegister`
-(`walk` / `run` / `idle` / ...). Those models leave the standard slots **empty**, so the port plays the
+The 1.12.2 port, however, only triggers on the **19 hard-coded standard names** from
+`AnimationRegister` (`walk` / `run` / `idle` / `death` / `attacked` / ...). Those models leave the standard slots **empty**, so the port plays the
 empty shells and the model shows **no movement at all while walking or running**. (The state-machine
 data was always parsed — it simply had **no consumer**.)
 
