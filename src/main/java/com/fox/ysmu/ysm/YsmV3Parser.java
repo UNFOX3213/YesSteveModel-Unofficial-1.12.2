@@ -128,7 +128,220 @@ public final class YsmV3Parser {
 
         YsmV3Parser parser = new YsmV3Parser(fmt);
         parser.deserialize(decompressed);
+        parser.normaliseAnimationAliases();
         return parser.outputs;
+    }
+
+    /** 移植版 AnimationRegister 里硬编码的标准动画名。 */
+    private static final String[] STANDARD_ANIMATIONS = {
+        "idle", "walk", "run", "sneak", "sneaking", "jump", "climb", "climbing", "swim", "fly"
+    };
+
+    /**
+     * 新版模型把移动动画放在自定义名字下（多为中文），并用 Bedrock 风格的
+     * {@code animation_controllers} 状态机驱动；而 1.12.2 移植版只认硬编码的英文标准名
+     * （walk / run / idle / ...），于是它播放的是那些空壳槽位，走动、跑步完全没有动作。
+     *
+     * <p>
+     * 状态机本身与移植版无关，但它把「标准状态 -> 实际动画名」这层对应关系写得很明确，
+     * 所以在解析期就把它翻译出来，并把实际动画的内容复制到空的标准槽位。
+     * 只填空槽位，已经有内容的模型（绝大多数老模型）完全不受影响。
+     */
+    private void normaliseAnimationAliases() {
+        Map<String, String> alias = new LinkedHashMap<>();
+        for (Map.Entry<String, byte[]> entry : outputs.entrySet()) {
+            if (!entry.getKey().endsWith(".json") || entry.getValue() == null) {
+                continue;
+            }
+            JsonObject root;
+            try {
+                JsonElement parsed = new com.google.gson.JsonParser().parse(
+                    new String(entry.getValue(), java.nio.charset.StandardCharsets.UTF_8));
+                if (!parsed.isJsonObject()) {
+                    continue;
+                }
+                root = parsed.getAsJsonObject();
+            } catch (RuntimeException ex) {
+                continue; // 不是 JSON 或解析失败：与动画无关
+            }
+            if (root.has("animation_controllers") && root.get("animation_controllers").isJsonObject()) {
+                collectControllerAliases(root.getAsJsonObject("animation_controllers"), alias);
+            }
+        }
+        if (alias.isEmpty()) {
+            return;
+        }
+        for (String fileName : new String[] { "main.animation.json", "arm.animation.json" }) {
+            byte[] animationJson = outputs.get(fileName);
+            if (animationJson != null) {
+                outputs.put(fileName, applyAnimationAliases(animationJson, alias));
+            }
+        }
+    }
+
+    /** 从状态机里读出 标准名 -> 实际动画名。 */
+    private static void collectControllerAliases(JsonObject controllers, Map<String, String> alias) {
+        for (Map.Entry<String, JsonElement> entry : controllers.entrySet()) {
+            if (!entry.getValue().isJsonObject()) {
+                continue;
+            }
+            JsonObject controller = entry.getValue().getAsJsonObject();
+            if (!controller.has("states") || !controller.get("states").isJsonObject()) {
+                continue;
+            }
+            JsonObject states = controller.getAsJsonObject("states");
+
+            // 初始状态就是待机
+            if (controller.has("initial_state") && controller.get("initial_state").isJsonPrimitive()) {
+                String idle = firstAnimationOf(states, controller.get("initial_state").getAsString());
+                if (idle != null) {
+                    alias.putIfAbsent("idle", idle);
+                }
+            }
+
+            // 状态在条件 ctrl.X 成立时跳过去，它绑定的第一个动画就是 X 该播的动画
+            for (Map.Entry<String, JsonElement> stateEntry : states.entrySet()) {
+                if (!stateEntry.getValue().isJsonObject()) {
+                    continue;
+                }
+                JsonObject state = stateEntry.getValue().getAsJsonObject();
+                if (!state.has("transitions") || !state.get("transitions").isJsonArray()) {
+                    continue;
+                }
+                for (JsonElement transition : state.getAsJsonArray("transitions")) {
+                    if (!transition.isJsonObject()) {
+                        continue;
+                    }
+                    for (Map.Entry<String, JsonElement> target : transition.getAsJsonObject().entrySet()) {
+                        if (!target.getValue().isJsonPrimitive()) {
+                            continue;
+                        }
+                        String condition = target.getValue().getAsString();
+                        String animation = firstAnimationOf(states, target.getKey());
+                        if (animation == null) {
+                            continue;
+                        }
+                        for (String standard : STANDARD_ANIMATIONS) {
+                            if (mentionsControllerFlag(condition, standard)) {
+                                alias.putIfAbsent(standard, animation);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static String firstAnimationOf(JsonObject states, String stateName) {
+        if (!states.has(stateName) || !states.get(stateName).isJsonObject()) {
+            return null;
+        }
+        JsonObject state = states.getAsJsonObject(stateName);
+        if (!state.has("animations") || !state.get("animations").isJsonArray()) {
+            return null;
+        }
+        JsonArray animations = state.getAsJsonArray("animations");
+        if (animations.size() == 0) {
+            return null;
+        }
+        JsonElement first = animations.get(0);
+        return first.isJsonPrimitive() ? first.getAsString() : null;
+    }
+
+    /**
+     * 判断条件里是否**肯定**地用到了 {@code ctrl.X}。
+     *
+     * <p>
+     * 否定形式不能算：{@code {"静止":"!ctrl.walk"}} 的意思是「不走路的时侯切回静止」，
+     * 目标状态 {@code 静止} 的动画（待机）并不是 walk 该播的东西。只有肯定形式
+     * {@code {"移动":"ctrl.walk"}} 才说明 {@code 移动} 状态绑定的就是 walk 的动画。
+     *
+     * <p>
+     * 另外 {@code ctrl.sneak} 也出现在 {@code ctrl.sneaking} 里，所以匹配到的位置右边不能
+     * 再接标识符字符；否定号还可能被括号隔开，例如 {@code !(ctrl.sneak)}。
+     */
+    private static boolean mentionsControllerFlag(String condition, String standard) {
+        String needle = "ctrl." + standard;
+        int from = 0;
+        while (true) {
+            int index = condition.indexOf(needle, from);
+            if (index < 0) {
+                return false;
+            }
+            int end = index + needle.length();
+            boolean rightOk = end >= condition.length() || !isIdentifierChar(condition.charAt(end));
+            if (rightOk && !isNegated(condition, index)) {
+                return true;
+            }
+            from = index + 1;
+        }
+    }
+
+    /** 向左跳过左括号，看是不是紧跟一个 {@code !}。 */
+    private static boolean isNegated(String condition, int index) {
+        int i = index - 1;
+        while (i >= 0 && condition.charAt(i) == '(') {
+            i--;
+        }
+        return i >= 0 && condition.charAt(i) == '!';
+    }
+
+    private static boolean isIdentifierChar(char c) {
+        return c == '_' || c == '.'
+            || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    }
+
+    /** 把实际动画的内容复制到空的标准槽位；已有内容的槽位一律不动。 */
+    private static byte[] applyAnimationAliases(byte[] animationJsonBytes, Map<String, String> alias) {
+        JsonObject root;
+        try {
+            JsonElement parsed = new com.google.gson.JsonParser().parse(
+                new String(animationJsonBytes, java.nio.charset.StandardCharsets.UTF_8));
+            if (!parsed.isJsonObject()) {
+                return animationJsonBytes;
+            }
+            root = parsed.getAsJsonObject();
+        } catch (RuntimeException ex) {
+            return animationJsonBytes;
+        }
+        if (!root.has("animations") || !root.get("animations").isJsonObject()) {
+            return animationJsonBytes;
+        }
+        JsonObject animations = root.getAsJsonObject("animations");
+
+        boolean changed = false;
+        for (Map.Entry<String, String> entry : alias.entrySet()) {
+            String standard = entry.getKey();
+            String actual = entry.getValue();
+            if (standard.equals(actual) || !animations.has(actual)) {
+                continue;
+            }
+            if (animations.has(standard) && animationHasBones(animations.get(standard))) {
+                continue; // 槽位已经有内容，绝不覆盖
+            }
+            JsonElement source = animations.get(actual);
+            if (!animationHasBones(source)) {
+                continue;
+            }
+            // 直接挂同一个节点即可：这里之后马上会把整棵树序列化出去
+            animations.add(standard, source);
+            changed = true;
+        }
+        if (!changed) {
+            return animationJsonBytes;
+        }
+        return root.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    private static boolean animationHasBones(JsonElement animation) {
+        if (animation == null || !animation.isJsonObject()) {
+            return false;
+        }
+        JsonObject object = animation.getAsJsonObject();
+        if (!object.has("bones") || !object.get("bones").isJsonObject()) {
+            return false;
+        }
+        return object.getAsJsonObject("bones").size() > 0;
     }
 
     private static int extractFormatFromHeader(String headerData) throws IOException {
