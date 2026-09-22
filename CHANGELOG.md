@@ -3,6 +3,31 @@
 All notable changes to this branch are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- **Support for model-embedded `animation_controllers`.** New-format `.ysm` models drive their
+  locomotion from a Bedrock-style state machine and keep the real clips under custom (often
+  non-English) names, leaving `walk` / `run` / `idle` as empty shells. The 1.12.2 port only triggers
+  on the hard-coded standard names from `AnimationRegister`, so such models played those empty shells
+  and showed no movement at all. `YsmV3Parser` now translates the state machine into
+  "standard name -> actual animation" aliases while parsing, and copies the real clip into an empty
+  standard slot: the initial state maps to `idle`, and a transition whose condition positively
+  mentions `ctrl.X` maps `X` to the target state's first animation. Negated conditions such as
+  `!ctrl.walk` are ignored, and `ctrl.sneak` does not match `ctrl.sneaking`. A slot that already
+  carries bones is never overwritten and a model without a controller returns its bytes untouched,
+  so existing models are unaffected. Only the parser changed - it is free of Minecraft types, so it
+  can be recompiled and remapped without stubbing the client model classes.
+
+### Fixed
+
+- **No movement animation on models that use `animation_controllers`** (e.g. `亚托莉.ysm`), the
+  user-visible symptom of the entry above. Verified on gson 2.8.0, the version the game ships and
+  the one `tools/build/build.ps1` compiles against: for that model `walk` / `run` / `idle` go from
+  0/0/0 bones to 55/49/65, matching the source clips, and all 19 models across both modpacks
+  produce output identical to the pre-change baseline.
+
 ## [1.0.1] - 2026-09-21
 
 ### Added
