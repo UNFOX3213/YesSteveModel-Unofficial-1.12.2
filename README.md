@@ -1,6 +1,7 @@
 # Yes Steve Model Unofficial — 1.12.2
 
-An unofficial Minecraft 1.12.2 port of Yes Steve Model, with **YSGP v3 (new encryption format) support**.
+An unofficial Minecraft 1.12.2 port of Yes Steve Model, with **YSGP v3 (new encryption format) support**
+and **model-embedded `animation_controllers` support**.
 
 [中文](#中文) · [English](#english)
 
@@ -11,10 +12,12 @@ An unofficial Minecraft 1.12.2 port of Yes Steve Model, with **YSGP v3 (new encr
 
 ## 中文
 
-Yes Steve Model 的非官方 1.12.2 移植。本分支在其基础上做了两件事：
+Yes Steve Model 的非官方 1.12.2 移植。本分支在其基础上做了三件事：
 
 1. **新增对 YSGP v3（新版加密格式）模型文件的读取支持**；
-2. **修复了导致游戏 preInit 阶段崩溃的 Jackson classpath 问题**。
+2. **支持模型内置的动画状态机（`animation_controllers`）** —— 让移动动画用**自定义名**（常见为中文）的模型
+   也能正常播放走路 / 跑步 / 待机；
+3. **修复了导致游戏 preInit 阶段崩溃的 Jackson classpath 问题**。
 
 > 上游项目：[sddsd2332/YesSteveModel-Unofficial](https://github.com/sddsd2332/YesSteveModel-Unofficial)
 > 本仓库为私有自用/备份分支。
@@ -67,7 +70,39 @@ v3 文件的整体结构：
 
 > 以上实现参考了作者提供的 YSMParser 工具（`YSMParser/external/` 与 `YSMParser/parsers/v3/`）。
 
-### 三、Jackson classpath 问题（已修复）
+### 三、模型内置动画状态机（`animation_controllers`）支持
+
+新版 `.ysm` 模型会把移动动画放在**自定义名字**下（常见为中文），并用 Bedrock 风格的
+`animation_controllers` 状态机来驱动，例如：
+
+```json
+{
+  "移动": { "animations": ["行走动画"], "transitions": [ { "静止": "!ctrl.walk" } ] },
+  "静止": { "animations": ["海边"] }
+}
+```
+
+（`静止` 由 `initial_state` 指定；`ctrl.walk` 是移植版会提供的控制器变量。）
+
+而 1.12.2 移植版只认 `AnimationRegister` 里**硬编码的英文标准名**（`walk` / `run` / `idle` / …），
+这类模型的标准槽位**是空的**，于是它播放的是空壳动画 —— 表现为**走路、跑步完全没有动作**。
+（状态机数据其实一直被解析出来，只是**没有任何消费者**。）
+
+**修复方式**：在解析期（`YsmV3Parser`）把状态机翻译成「标准名 → 实际动画名」，
+并把实际动画的内容**复制到空的标准槽位**：
+
+- `initial_state` 指向的状态，其首个动画映射到 `idle`；
+- 某条 transition 的条件里**肯定**出现 `ctrl.X` 时，把**目标状态**的首个动画映射到 `X`；
+- **否定**形式（`!ctrl.walk`）不算数 —— 它的意思是「不走路的时侯切回静止」，
+  目标状态绑的并不是 walk 该播的动画；
+- `ctrl.sneak` 不会误命中 `ctrl.sneaking`（匹配位置的右边不能再接标识符字符），
+  括号包裹的否定（`!(ctrl.sneak)`）也能识别；
+- **已有内容的槽位一律不覆盖**；没有状态机的模型原样返回 —— 既有模型完全不受影响。
+
+> 只改了 `YsmV3Parser`：它不依赖任何 Minecraft 类型，因此无需为客户端模型类补 stub，
+> 就能重编并做 MCP → SRG 重映射。
+
+### 四、Jackson classpath 问题（已修复）
 
 `geckolib3/geo/raw/pojo/` 下的 17 个 POJO 原本基于 **Jackson**（`ObjectMapper`、`@JsonProperty`、
 `JsonDeserializer` 等）。但 **Forge 1.12.2 的运行环境只自带 Gson，不含 jackson-databind**，
@@ -81,7 +116,7 @@ NoClassDefFoundError: com/fasterxml/jackson/databind/ObjectMapper
 `jackson-databind` 的 embed 依赖。迁移时保持了全部公开 API（getter/setter/字段/枚举常量）不变。
 原始的 Jackson 版本 POJO 保存在 `_jackson-bak/`（未纳入版本控制，仅本地参考）。
 
-### 四、环境要求
+### 五、环境要求
 
 - **Minecraft 1.12.2**
 - **Forge 14.23.5.2847**
@@ -91,14 +126,14 @@ NoClassDefFoundError: com/fasterxml/jackson/databind/ObjectMapper
 > 这是必须的：游戏运行在 Java 8 上，而 Forge 自带的 ASM 无法处理更高版本的字节码
 > （会报 `IllegalArgumentException` / `NoClassDefFoundError`）。
 
-### 五、安装
+### 六、安装
 
-1. 从 [Releases](../../releases) 下载 `Yes-Steve-Model-Unofficial-1.0.1-v3.jar`
-   （或使用仓库内 `dist/` 下的同一文件）；
+1. 从 [Releases](../../releases) 下载最新的 `Yes-Steve-Model-Unofficial-1.0.2.jar`
+   （或使用仓库内 `dist/` 下的同一文件 —— jar 内部的 `mod_version` 仍是 `1.0.1`）；
 2. 放入 `.minecraft/mods/`；
 3. 启动游戏。模型文件放在实例的 `config/ysmu/custom/` 目录下。
 
-### 六、构建说明（重要）
+### 七、构建说明（重要）
 
 **本仓库无法直接用原样的 Gradle 配置构建**，原因与代码无关，而是上游工具链变了：
 
@@ -135,8 +170,15 @@ net.burningtnt.webp (SimpleWEBP)    // 源码内置：纯 Java WebP(VP8L) 解码
                                     //   说明与许可证见 third-party/
 ```
 
-### 七、本次改动清单
+### 八、本次改动清单
 
+- **模型内置动画状态机的解析期归一化**（`YsmV3Parser`）：新增 `STANDARD_ANIMATIONS` 常量，以及
+  `normaliseAnimationAliases()` / `collectControllerAliases()` / `firstAnimationOf()` /
+  `mentionsControllerFlag()` / `isNegated()` / `applyAnimationAliases()` / `animationHasBones()` /
+  `isIdentifierChar()` 共 8 个私有方法，并在 `parse()` 末尾调用一次。它从模型自带的
+  `animation_controllers` 读出「标准状态 → 实际动画名」，再把实际动画的内容**复制**到**空**的
+  标准槽位（已有内容的槽位一律不覆盖）。以 `亚托莉.ysm` 为例，`walk` / `run` / `idle` 的骨骼数
+  由 **0 / 0 / 0** 变为 **55 / 49 / 65**
 - 新增 `com.fox.ysmu.ysm` 包：
   `YsmCityHash64`、`YsmXChaCha20`、`YsmMt19937_64`、`YsmZstd`、`YsmZstdCodec`、
   `YsmV3Crypto`、`YsmByteReader`、`YsmV3Parser`
@@ -164,7 +206,7 @@ net.burningtnt.webp (SimpleWEBP)    // 源码内置：纯 Java WebP(VP8L) 解码
 - 17 个 geckolib POJO：Jackson → Gson
 - `gradle/scripts/dependencies.gradle`：移除 jackson-databind，新增 aircompressor
 
-### 八、验证情况
+### 九、验证情况
 
 在 **153 个真实模型文件**（来自两个模型目录）上做了全量扫描：
 
@@ -185,6 +227,11 @@ net.burningtnt.webp (SimpleWEBP)    // 源码内置：纯 Java WebP(VP8L) 解码
 - **元数据交叉校验（独立证据）**：文件头里有**明文**自述信息，解出的 `ysm.json` 里有**解密后二进制**中的同一信息，两者在 name / license / free 上完全一致（覆盖 format 4/15/26/28/31）；
 - **走 mod 自身代码路径**：用 mod 的 `Converter.fromJsonString()` 解析产出的 `main.json`，各 format 样本（骨骼 100–1175 根）全部通过并完成序列化往返；
 - **Java 8 实测**：在**游戏实际使用的 Java 8 运行时**（1.8.0_51）上，仅用「新 jar + gson 2.8.0」跑通以上全部验证；jar 内 502 个 class 均为 class major 52。
+- **动画状态机修复的验证（在游戏实际使用的 gson 2.8.0 下）**：`亚托莉.ysm` 的 `walk` / `run` / `idle`
+  由 **0 / 0 / 0** 变为 **55 / 49 / 65** 根骨骼，与源动画 `行走动画` / `跑步动画` / `海边` 一一对应；
+  对照模型 `baalice60.ysm` 保持 **68 / 45 / 2** 不变。两个整合包下共 **19 个模型**的输出与改动前基线
+  **逐项相同**（`withController=3`、`emptyWalkSlot=0`、`needsAlias=0`），即**零回归** —— 其中 3 个
+  自带状态机但槽位已有内容的模型确实没有被覆盖。
 - **光影修复的行为验证**：把「同一帧绘制两次」的场景用反射直接喂给修复后的 `applyHeadLook`（阴影通道 +
   主通道，两次 `seekTime` 相同）：修复后头部俯仰为 **基准 + 40° = 68.65°**，即只叠加了一份；
   而未修复的自增写法在同一场景下得到 **基准 + 80° = 108.65°** —— 恰好翻倍，这正是「头埋进胸口」的来历。
@@ -194,7 +241,7 @@ net.burningtnt.webp (SimpleWEBP)    // 源码内置：纯 Java WebP(VP8L) 解码
 
 旧的 v1/v2 文件会抛出明确的「不是 v3 文件」异常，并由 `YesModelUtils` 的原有分支处理，行为不变。
 
-### 九、许可与致谢
+### 十、许可与致谢
 
 - 本仓库沿用上游的 MIT 许可（见 `LICENSE.md`）；
 - Yes Steve Model 原作者及其模型作者；
@@ -207,10 +254,12 @@ net.burningtnt.webp (SimpleWEBP)    // 源码内置：纯 Java WebP(VP8L) 解码
 
 ## English
 
-An unofficial Minecraft 1.12.2 port of Yes Steve Model. This branch adds two things on top of it:
+An unofficial Minecraft 1.12.2 port of Yes Steve Model. This branch adds three things on top of it:
 
 1. **Support for reading YSGP v3 (the new encryption format) model files**;
-2. **A fix for the Jackson classpath crash that killed the game during `preInit`.**
+2. **Support for model-embedded `animation_controllers`** — models whose locomotion clips live under
+   custom (often non-English) names now play walk / run / idle correctly;
+3. **A fix for the Jackson classpath crash that killed the game during `preInit`.**
 
 > Upstream project: [sddsd2332/YesSteveModel-Unofficial](https://github.com/sddsd2332/YesSteveModel-Unofficial)
 > This repository is a private, personal/backup fork.
@@ -269,7 +318,43 @@ substituted.
 > The implementation was written against the YSMParser tool provided by the original author
 > (`YSMParser/external/` and `YSMParser/parsers/v3/`).
 
-### 3. The Jackson classpath problem (fixed)
+### 3. Model-embedded animation controllers (`animation_controllers`)
+
+New-format `.ysm` models put their locomotion clips under **custom names** (usually non-English) and
+drive them from a Bedrock-style `animation_controllers` state machine, for example:
+
+```json
+{
+  "移动": { "animations": ["行走动画"], "transitions": [ { "静止": "!ctrl.walk" } ] },
+  "静止": { "animations": ["海边"] }
+}
+```
+
+(`静止` is the state named by `initial_state`; `ctrl.walk` is a controller variable the port already
+supplies.)
+
+The 1.12.2 port, however, only triggers on the **hard-coded standard names** from `AnimationRegister`
+(`walk` / `run` / `idle` / ...). Those models leave the standard slots **empty**, so the port plays the
+empty shells and the model shows **no movement at all while walking or running**. (The state-machine
+data was always parsed — it simply had **no consumer**.)
+
+**The fix** translates the state machine into "standard name -> actual animation" aliases while parsing
+(`YsmV3Parser`) and copies the real clip into the **empty** standard slot:
+
+- the state named by `initial_state` contributes its first animation as `idle`;
+- when a transition's condition **positively** mentions `ctrl.X`, the **target** state's first animation
+  is used for `X`;
+- **negated** conditions (`!ctrl.walk`) do not count — they mean "switch back to idle when not walking",
+  and the target state does not carry what walk should play;
+- `ctrl.sneak` does not match `ctrl.sneaking` (a match may not be followed by an identifier character),
+  and a parenthesised negation such as `!(ctrl.sneak)` is still recognised;
+- a slot that already carries bones is **never overwritten**, and a model without a controller returns
+  its bytes untouched — existing models are completely unaffected.
+
+> Only `YsmV3Parser` changed: it is free of Minecraft types, so it needed no client-model stubs and
+> could be recompiled and MCP -> SRG remapped on its own.
+
+### 4. The Jackson classpath problem (fixed)
 
 The 17 POJOs under `geckolib3/geo/raw/pojo/` were originally built on **Jackson** (`ObjectMapper`,
 `@JsonProperty`, `JsonDeserializer`, ...). Forge 1.12.2 ships Gson but **not** jackson-databind, so
@@ -284,7 +369,7 @@ the embedded `jackson-databind` dependency. The entire public API (getters/sette
 constants) was kept intact. The pristine Jackson versions are kept in `_jackson-bak/`, which is not
 tracked by git and exists only as a local reference.
 
-### 4. Requirements
+### 5. Requirements
 
 - **Minecraft 1.12.2**
 - **Forge 14.23.5.2847**
@@ -294,14 +379,15 @@ tracked by git and exists only as a local reference.
 > That is mandatory: the game runs on Java 8, and Forge's bundled ASM cannot handle newer bytecode
 > (it fails with `IllegalArgumentException` / `NoClassDefFoundError`).
 
-### 5. Installation
+### 6. Installation
 
-1. Download `Yes-Steve-Model-Unofficial-1.0.1-v3.jar` from [Releases](../../releases)
-   (or use the identical file under `dist/` in this repository);
+1. Download the latest `Yes-Steve-Model-Unofficial-1.0.2.jar` from [Releases](../../releases)
+   (or use the identical file under `dist/` in this repository — the jar's internal `mod_version`
+   is still `1.0.1`);
 2. Drop it into `.minecraft/mods/`;
 3. Launch the game. Model files go into the instance's `config/ysmu/custom/` directory.
 
-### 6. Build notes (important)
+### 7. Build notes (important)
 
 **This repository cannot be built with its Gradle configuration as committed.** The cause is
 unrelated to the code — the upstream toolchain changed:
@@ -342,8 +428,16 @@ net.burningtnt.webp (SimpleWEBP)    // vendored source: pure-Java WebP (VP8L) de
                                     //   see third-party/ for the notice and licences
 ```
 
-### 7. Changes in this branch
+### 8. Changes in this branch
 
+- **Parse-time normalisation of model-embedded animation controllers** (`YsmV3Parser`): a new
+  `STANDARD_ANIMATIONS` constant plus eight private methods — `normaliseAnimationAliases()`,
+  `collectControllerAliases()`, `firstAnimationOf()`, `mentionsControllerFlag()`, `isNegated()`,
+  `applyAnimationAliases()`, `animationHasBones()` and `isIdentifierChar()` — invoked once at the end
+  of `parse()`. It reads "standard state -> actual animation" out of the model's own
+  `animation_controllers` and **copies** the real clip into the **empty** standard slot (a slot that
+  already carries bones is never overwritten). For `亚托莉.ysm` this takes `walk` / `run` / `idle` from
+  **0 / 0 / 0** to **55 / 49 / 65** bones
 - New `com.fox.ysmu.ysm` package:
   `YsmCityHash64`, `YsmXChaCha20`, `YsmMt19937_64`, `YsmZstd`, `YsmZstdCodec`,
   `YsmV3Crypto`, `YsmByteReader`, `YsmV3Parser`
@@ -378,7 +472,7 @@ net.burningtnt.webp (SimpleWEBP)    // vendored source: pure-Java WebP (VP8L) de
 - 17 geckolib POJOs: Jackson → Gson
 - `gradle/scripts/dependencies.gradle`: removed jackson-databind, added aircompressor
 
-### 8. Verification
+### 9. Verification
 
 A full sweep was run over **153 real model files** from two model directories:
 
@@ -408,6 +502,12 @@ What was checked:
 - **On Java 8**: all of the above ran on the **exact Java 8 runtime the game uses** (1.8.0_51) with
   nothing but the new jar + gson 2.8.0 on the classpath; all 502 classes in the jar are class
   major 52.
+- **Animation-controller fix, verified under gson 2.8.0** (the version the game ships): `walk` / `run` /
+  `idle` for `亚托莉.ysm` go from **0 / 0 / 0** to **55 / 49 / 65** bones, matching the source clips
+  `行走动画` / `跑步动画` / `海边`, while the control model `baalice60.ysm` stays at **68 / 45 / 2**.
+  Across both modpacks all **19 models** produce output identical to the pre-change baseline
+  (`withController=3`, `emptyWalkSlot=0`, `needsAlias=0`) — no regression — and the three models that
+  ship a controller but already had content in the standard slots were indeed left untouched.
 - **Behavioural check of the shader fix**: the "one frame, drawn twice" situation was fed straight
   into the fixed `applyHeadLook` through reflection (shadow pass + main pass, both with the same
   `seekTime`). The fixed code ends up at **base + 40° = 68.65°**, i.e. exactly one look rotation,
@@ -421,7 +521,7 @@ What was checked:
 Legacy v1/v2 files raise an explicit "not a v3 file" error and are handled by the pre-existing
 `YesModelUtils` branch, unchanged.
 
-### 9. License and credits
+### 10. License and credits
 
 - This repository keeps the upstream MIT license (see `LICENSE.md`);
 - The original Yes Steve Model authors and the model creators;
