@@ -132,13 +132,24 @@ public final class YsmV3Parser {
         return parser.outputs;
     }
 
-    /** 移植版 AnimationRegister 里硬编码的标准动画名。 */
+    /**
+     * 移植版 {@code AnimationRegister.registerAnimationState()} 里硬编码的**全部**标准动画名 ——
+     * 也就是 1.12.2 版真正会去播放的那些名字。别名归一化只会往这些槽位里填东西。
+     *
+     * <p>
+     * 注意 {@code climb}/{@code climbing}、{@code sneak}/{@code sneaking}、
+     * {@code swim}/{@code swim_stand}、{@code ride}/{@code ride_pig} 这类前缀关系，
+     * 由 {@link #mentionsControllerFlag} 的「右侧不得再接标识符字符」规则区分。
+     */
     private static final String[] STANDARD_ANIMATIONS = {
-        "idle", "walk", "run", "sneak", "sneaking", "jump", "climb", "climbing", "swim", "fly"
+        "idle", "walk", "run", "sneak", "sneaking", "jump",
+        "climb", "climbing", "swim", "swim_stand", "fly", "elytra_fly",
+        "death", "sleep", "attacked",
+        "ride", "ride_pig", "boat", "sit"
     };
 
     /**
-     * 新版模型把移动动画放在自定义名字下（多为中文），并用 Bedrock 风格的
+     * 新版模型把动画放在自定义名字下（多为中文），并用 Bedrock 风格的
      * {@code animation_controllers} 状态机驱动；而 1.12.2 移植版只认硬编码的英文标准名
      * （walk / run / idle / ...），于是它播放的是那些空壳槽位，走动、跑步完全没有动作。
      *
