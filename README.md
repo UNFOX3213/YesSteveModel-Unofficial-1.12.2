@@ -233,6 +233,8 @@ net.burningtnt.webp (SimpleWEBP)    // 源码内置：纯 Java WebP(VP8L) 解码
   对照模型 `baalice60.ysm` 保持 **68 / 45 / 2** 不变。两个整合包下共 **19 个模型**的输出与改动前基线
   **逐项相同**（`withController=3`、`emptyWalkSlot=0`、`needsAlias=0`），即**零回归** —— 其中 3 个
   自带状态机但槽位已有内容的模型确实没有被覆盖。
+- **实机验证**：把模型重命名为纯 ASCII（`yatuoli.ysm`）后放进整合包实测，**走路 / 跑步 / 待机动画正常播放**
+  —— 修复前走动是完全没有动作的。
 - **光影修复的行为验证**：把「同一帧绘制两次」的场景用反射直接喂给修复后的 `applyHeadLook`（阴影通道 +
   主通道，两次 `seekTime` 相同）：修复后头部俯仰为 **基准 + 40° = 68.65°**，即只叠加了一份；
   而未修复的自增写法在同一场景下得到 **基准 + 80° = 108.65°** —— 恰好翻倍，这正是「头埋进胸口」的来历。
@@ -509,6 +511,9 @@ What was checked:
   Across both modpacks all **19 models** produce output identical to the pre-change baseline
   (`withController=3`, `emptyWalkSlot=0`, `needsAlias=0`) — no regression — and the three models that
   ship a controller but already had content in the standard slots were indeed left untouched.
+- **On real hardware**: with the model renamed to a pure-ASCII file name (`yatuoli.ysm`) and dropped
+  into the modpack, walking / running / idling all animate correctly in game — before the fix the
+  model showed no movement at all.
 - **Behavioural check of the shader fix**: the "one frame, drawn twice" situation was fed straight
   into the fixed `applyHeadLook` through reflection (shadow pass + main pass, both with the same
   `seekTime`). The fixed code ends up at **base + 40° = 68.65°**, i.e. exactly one look rotation,

@@ -29,7 +29,8 @@ All notable changes to this branch are recorded here. The format follows
   user-visible symptom of the entry above. Verified on gson 2.8.0, the version the game ships and
   the one `tools/build/build.ps1` compiles against: for that model `walk` / `run` / `idle` go from
   0/0/0 bones to 55/49/65, matching the source clips, and all 19 models across both modpacks
-  produce output identical to the pre-change baseline.
+  produce output identical to the pre-change baseline. Confirmed in game with the model renamed to a
+  pure-ASCII file name (`yatuoli.ysm`): walking, running and idling all animate correctly.
 
 ## [1.0.1] - 2026-09-21
 
