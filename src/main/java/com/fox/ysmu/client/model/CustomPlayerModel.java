@@ -10,6 +10,8 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.LocalModelLoader;
 import com.fox.ysmu.client.animation.AnimationRegister;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
 import com.fox.ysmu.util.ModelIdUtil;
@@ -58,6 +60,12 @@ public class CustomPlayerModel extends AnimatedGeoModel {
     @Override
 
     public ResourceLocation getModelLocation(Object object) {
+        // 服务端同步会先清空客户端注册表再由它自己下发，本地 config/ysmu/custom/ 里的模型因此会消失。
+        // 这里无条件补注册一次：注册表里都在的时候只是一次很小的集合查找，不读盘；
+        // 被服务端同步清空后，下一次查找就会自动把本地模型补回来。
+        LocalModelLoader.ensureRegistered();
+        // 模型确实不存在时不必在这里兜底：CustomPlayerEntity.getMainModel() / getAnimation()
+        // 自己就会退回默认模型与默认动画。
         if (object instanceof CustomPlayerEntity customPlayer) {
             return customPlayer.getMainModel();
         }

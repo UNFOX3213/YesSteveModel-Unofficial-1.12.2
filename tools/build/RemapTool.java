@@ -186,18 +186,23 @@ public class RemapTool {
 
     private static void remap(Path path, Map<String, String> map) throws IOException {
         byte[] original = Files.readAllBytes(path);
-        int found = 0;
-        for (String key : map.keySet()) {
-            if (containsUtf8(original, key)) {
-                found++;
+        // Only rewrite the mappings this particular class actually contains. Different classes
+        // reference different subsets of the Minecraft API, so demanding that every mapping in
+        // srg-map.txt appear in every class would make the table impossible to extend.
+        // Anything left un-remapped is still caught by the `check` pass build.ps1 runs afterwards.
+        Map<String, String> present = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : map.entrySet()) {
+            if (containsUtf8(original, e.getKey())) {
+                present.put(e.getKey(), e.getValue());
             }
         }
-        if (found != map.size()) {
-            throw new IllegalStateException(path.getFileName() + ": only " + found + " of " + map.size()
-                    + " mappings are present in this class; refuse to rewrite");
+        if (present.isEmpty()) {
+            System.out.println("nothing to remap in " + path.getFileName());
+            return;
         }
-        Files.write(path, rewrite(original, map));
-        System.out.println("remapped " + map.size() + " entries in " + path.getFileName());
+        Files.write(path, rewrite(original, present));
+        System.out.println("remapped " + present.size() + " entrie(s) in " + path.getFileName()
+                + " " + present.keySet());
     }
 
     private static boolean containsUtf8(byte[] b, String needle) {

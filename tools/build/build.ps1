@@ -262,6 +262,7 @@ $copied = 0
 Get-ChildItem -LiteralPath $classesDir -Recurse -Filter *.class | ForEach-Object {
     $relative = $_.FullName.Substring($classesDir.Length + 1)
     if ($relative -like 'net\minecraft\*') { return }   # stubs are compile-only
+    if ($relative -like 'net\minecraftforge\*') { return }   # Forge stubs are compile-only too
     if ($relative -like 'org\jetbrains\*') { return }   # stub annotations, compile-only
     $destination = Join-Path $workDir $relative
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
@@ -279,6 +280,7 @@ foreach ($entry in Read-List (Join-Path $here 'remove.txt')) {
 }
 
 if (Test-Path -LiteralPath (Join-Path $workDir 'net\minecraft')) { Fail 'stub classes leaked into the jar' }
+if (Test-Path -LiteralPath (Join-Path $workDir 'net\minecraftforge')) { Fail 'Forge stub classes leaked into the jar' }
 if (Test-Path -LiteralPath (Join-Path $workDir 'org\jetbrains')) { Fail 'stub classes leaked into the jar' }
 
 # ------------------------------------------------------------------- checks
