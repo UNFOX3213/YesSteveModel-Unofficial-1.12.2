@@ -3,6 +3,56 @@
 All notable changes to this branch are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.3] - 2026-10-03
+
+### Added
+
+- **Native support for 1.2.0 (`spec 2`) folder models.** `config/ysmu/custom/` accepts two directory
+  layouts: 1.1.4 keeps `main.json` / `arm.json` / textures / animations at the top level, while 1.2.0
+  keeps only `ysm.json` there and puts the content in `models/`, `animations/` and `textures/`. Only
+  the 1.1.4 layout was recognised, so a 1.2.0 model never reached the model list at all and the model
+  screen offered its "repair" button for it. `FolderFormat` now reads either layout, and merges the
+  1.2.0 manifest metadata (name, authors, tips, licence, `height_scale`, `width_scale`,
+  `extra_animation_names`) into the geometry's `description` **in memory** - the same merge the repair
+  button performs, except that it never touches the disk. That matters, because the repair flattens the
+  folder and drops `avatar/*.png`, `sounds/`, the `tac` / `carryon` animations and the original
+  `ysm.json`; loading the layout natively keeps every file.
+- **Local models survive a server sync again.** Joining a server clears the client registries, after
+  which only the models the server sends come back - so anything under `config/ysmu/custom/` became
+  unusable and invisible, including in single-player. A new `LocalModelLoader` re-registers those
+  models, skips any id the server has already sent, and repeats that after every later sync.
+- **Servers no longer reject clients that do not have the mod.** Registering a network channel makes
+  Forge treat a mod as a "network mod" and require it on the other side, so a client without it was
+  disconnected during the handshake with `Requires version 1.0.1 but mod is not found on client.` That
+  message is produced by `NetworkModHolder$DefaultNetworkChecker`, and a `@NetworkCheckHandler` on the
+  mod class replaces that checker. Nothing else about the protocol changed.
+
+### Fixed
+
+- **1.2.0 folder models were not recognised at all** - see the entry above. The user-visible symptom
+  was a model that could not be selected without first running the destructive "repair".
+- **Folder models that ship more than one texture could pick the wrong one.** `ServerModelInfo`
+  returns the *first* entry of the texture set, and `FolderFormat` built that set as a `HashMap`, so
+  the choice followed hash order. A model carrying both `skin.png` (the real skin) and `texture.png`
+  therefore rendered with the wrong image over most of its surface. The map is now ordered, and the
+  texture named by `ysm.json -> files.player.texture[0].uv` is placed first. The same class of bug was
+  fixed for `.ysm` packages in 1.0.1 (`YsmFormat` / `EncryptTools`) but `FolderFormat` was missed.
+- **A nested directory under `config/ysmu/custom/` crashed the server during `preInit`.** The model
+  scan rebuilt each directory's path from its name, so a directory one level deeper resolved to a path
+  that does not exist and `FileUtils.listFiles` threw
+  `IllegalArgumentException: Parameter 'directory' is not a directory`. Every directory is now read
+  through its own path, and the model id comes from its path relative to `custom/`.
+
+### Changed
+
+- Build: `RemapTool` now rewrites only the mappings a class actually contains - demanding all of them
+  in every class made the table impossible to extend. Compile-only Forge stubs were added for the
+  recompiled mod class, the packaging step strips `net/minecraftforge/**` stubs, and it fails the
+  build if any stub survives. That leak was caught while developing this change and never shipped: a
+  leaked `NetworkRegistry` stub returns `null` from `newSimpleChannel`, and `PacketHandler`
+  initialises its channel from exactly that call, so a released jar would have crashed on load.
+- The jar deliberately still reports `mod_version 1.0.1`; only the release number moves on.
+
 ## [1.0.2] - 2026-09-22
 
 ### Added

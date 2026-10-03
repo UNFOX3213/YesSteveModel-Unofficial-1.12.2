@@ -42,6 +42,17 @@ v3 内部有多种二进制布局，由文本头里的 `<format>` 决定：
 
 三种布局均已实现，并且都用真实模型文件验证过。
 
+除了 `.ysm` 单文件，`config/ysmu/custom/` 下也可以直接放**目录形式**的模型，有两种布局：
+
+| 布局 | 特征 | 状态 |
+|---|---|---|
+| 1.1.4 | 顶层直接是 `main.json` / `arm.json` / `*.png` / `*.animation.json` | 原本支持 |
+| **1.2.0（`spec 2`）** | 顶层只有 `ysm.json`，内容在 `models/`、`animations/`、`textures/` 子目录 | **本分支新增（直接读盘）** |
+
+两种布局都是**直接读盘**：1.2.0 的元数据（名称、作者、缩放、额外动画名）写在 `ysm.json` 里，加载时**在内存中**并入几何的 `description`，**不做任何磁盘转换，不搬动、不删除任何文件**。
+
+> 模型界面的「修复」按钮只对**加载失败**的目录生效。两种布局现在都能正常加载，所以它不会再碰这类模型——而它一旦动手就会摊平目录，并丢掉 `avatar/`、`sounds/`、`tac`/`carryon` 动画和原 `ysm.json`。
+
 ### 二、v3 格式与解密链路（维护参考）
 
 v3 文件的整体结构：
@@ -129,10 +140,15 @@ NoClassDefFoundError: com/fasterxml/jackson/databind/ObjectMapper
 
 ### 六、安装
 
-1. 从 [Releases](../../releases) 下载最新的 `Yes-Steve-Model-Unofficial-1.0.2.jar`
+1. 从 [Releases](../../releases) 下载最新的 `Yes-Steve-Model-Unofficial-1.0.3.jar`
    （或使用仓库内 `dist/` 下的同一文件 —— jar 内部的 `mod_version` 仍是 `1.0.1`）；
 2. 放入 `.minecraft/mods/`；
 3. 启动游戏。模型文件放在实例的 `config/ysmu/custom/` 目录下。
+
+**服务端与免客户端**：把同一个 jar 放进服务端的 `mods/` 之后，**没装这个模组的客户端也能进服**。
+服务端在握手阶段不再要求对端装有本模组（`@NetworkCheckHandler`）；而本模组的网络包对没有注册该通道
+的客户端会被 Forge **放行给原版**，由原版静默忽略，所以不会掉线——这类玩家只是看到原版外观。
+装了模组但版本较旧的客户端同样不受影响：协议没有新增消息，也没有改变任何发包条件。
 
 ### 七、构建说明（重要）
 
@@ -161,6 +177,11 @@ fastutil 7.1.0、gson 2.8.0、commons-io 2.5、log4j-api 2.8.1 —— **不联�
 运行时却会 `NoSuchMethodError`。脚本因此在编译后用 `RemapTool check` 找出仍是 MCP 形态的引用、
 按 `srg-map.txt` 改写，并在**仍有残留时让构建直接失败**。
 
+重编 `YesSteveModel`（`@Mod` 类）这类会引用 Forge 类型的类时，编译还需要**只用于编译**的 Forge 桩
+（`tools/build/stubs/net/minecraftforge/**`）。打包步骤会把它们从 jar 里剔除，并在有残留时让构建
+直接失败——桩一旦进包会遮蔽 Forge 的真类（例如桩里的 `NetworkRegistry.newSimpleChannel()` 返回
+`null`，而 `PacketHandler` 正是用它初始化通道，进包就等于一加载就崩）。
+
 详细说明、各部分作用与已知限制见 `tools/build/README.md`。
 
 依赖：
@@ -173,6 +194,22 @@ net.burningtnt.webp (SimpleWEBP)    // 源码内置：纯 Java WebP(VP8L) 解码
 
 ### 八、本次改动清单
 
+- **目录模型的 1.2.0（`spec 2`）布局原生支持**（`FolderFormat`）：以 `ysm.json` 为准识别布局，从
+  `models/` / `animations/` / `textures/` 读取，并把清单元数据（名称、作者、缩放、
+  `extra_animation_names`）**在内存中**并入几何的 `description`；此前只认 1.1.4 扁平布局，
+  这类模型连模型列表都进不去。附带把贴图表改为**保序**，并把 `files.player.texture[0].uv`
+  指定的贴图排到第一位 —— `ServerModelInfo.getTexture()` 取的就是第一个元素，原先顺序由
+  HashMap 决定，同时带 `skin.png` 与 `texture.png` 的模型会大面积用错贴图
+  （1.0.1 修过 `YsmFormat` / `EncryptTools`，漏了 `FolderFormat`）
+- **嵌套目录导致的启动崩溃修复**（`FolderFormat`）：不再用目录名重拼路径，改用目录自身的真实路径，
+  id 取相对 `custom/` 的相对路径。旧写法在 `custom/` 下再嵌一层目录时会抛
+  `IllegalArgumentException: Parameter 'directory' is not a directory`，服务端 `preInit` 直接崩
+- 新增 `LocalModelLoader`：服务端同步会清空客户端注册表，之后把 `config/ysmu/custom/` 下的本地模型
+  补注册回去（服务端已下发的同名模型以服务端为准），模型列表里不会再消失
+- `YesSteveModel` 增加 `@NetworkCheckHandler`：替换 Forge 的默认网络检查器，**没装本模组的客户端
+  也能进服**；协议不新增消息、不改发包条件，旧版本客户端不受影响
+- 构建：`RemapTool` 改为只重写类中实际存在的映射；新增只用于编译的 Forge 桩；打包时剔除
+  `net/minecraftforge/**` 桩，并在有残留时让构建失败
 - **模型内置动画状态机的解析期归一化**（`YsmV3Parser`）：新增 `STANDARD_ANIMATIONS` 常量，以及
   `normaliseAnimationAliases()` / `collectControllerAliases()` / `firstAnimationOf()` /
   `mentionsControllerFlag()` / `isNegated()` / `applyAnimationAliases()` / `animationHasBones()` /
@@ -241,6 +278,15 @@ net.burningtnt.webp (SimpleWEBP)    // 源码内置：纯 Java WebP(VP8L) 解码
   另外还覆盖了同帧内绘制 5 次、两名玩家交错绘制、同帧内视角数据更新、以及下一帧动画重新求解后基准刷新
   等情形，全部通过。
 - **实机验证**：在整合包中**开启光影实测，头部姿态恢复正常**（此前头会埋进胸口）；关闭光影时行为与以往一致。
+- **1.2.0 目录模型原生加载的验证（走 mod 自身代码路径，未实机）**：把 `oralkingwinefox` 复制一份到
+  临时目录后，直接用 `FolderFormat.listModelIds()` / `getModelData()` 读取，得到
+  `listModelIds = [oralkingwinefox]`、`model keys = [main, arm]`、`animation keys = [extra, main, arm]`、
+  **`texture order = [skin.png, texture.png]`**（第一个即被选中的主贴图；`skin.png` 是 244×244 的
+  真皮肤，读出的字节数 21385 与文件一致）、`has extra_info = true`、`ysm_height_scale = 0.7`、
+  `ysm_width_scale = 0.7`、`extra_animation_names = […, "蹲", "注意时间并没有停止", "看股票", "死"]`
+- **免客户端进服的验证状态**：已确认 `@NetworkCheckHandler` 是 RuntimeVisible 注解且挂在方法上、
+  `checkRemote(Map, Side)` 的字节码为 `iconst_1; ireturn`（无条件放行），并且包内不再含此前实验中
+  新增的 11 号消息（协议与 1.0.2 一致）。**尚未实机确认**没装模组的客户端能成功进服。
 
 旧的 v1/v2 文件会抛出明确的「不是 v3 文件」异常，并由 `YesModelUtils` 的原有分支处理，行为不变。
 
@@ -286,6 +332,21 @@ Inside v3 there are several binary layouts, selected by `<format>` in the text h
 | `> 15` | modern | ✅ Implemented |
 
 All three layouts are implemented, and each was verified against real model files.
+
+Besides a single `.ysm` file, `config/ysmu/custom/` also accepts **directory** models, in one of two layouts:
+
+| Layout | Marker | Status |
+|---|---|---|
+| 1.1.4 | `main.json` / `arm.json` / `*.png` / `*.animation.json` at the top level | Supported originally |
+| **1.2.0 (`spec 2`)** | only `ysm.json` at the top level; content under `models/`, `animations/`, `textures/` | **Added by this branch (read directly)** |
+
+Either layout is read **straight from disk**: a 1.2.0 model keeps its metadata (name, authors, scales,
+extra animation names) in `ysm.json`, and that is merged into the geometry `description` **in memory** —
+no on-disk conversion, and no file is moved or deleted.
+
+> The "repair" button in the model screen only applies to directories that failed to load. Both layouts
+> now load, so it no longer touches such models — and when it does run it flattens the folder and drops
+> `avatar/`, `sounds/`, the `tac`/`carryon` animations and the original `ysm.json`.
 
 ### 2. The v3 format and its decryption chain (maintainer notes)
 
@@ -384,11 +445,18 @@ tracked by git and exists only as a local reference.
 
 ### 6. Installation
 
-1. Download the latest `Yes-Steve-Model-Unofficial-1.0.2.jar` from [Releases](../../releases)
+1. Download the latest `Yes-Steve-Model-Unofficial-1.0.3.jar` from [Releases](../../releases)
    (or use the identical file under `dist/` in this repository — the jar's internal `mod_version`
    is still `1.0.1`);
 2. Drop it into `.minecraft/mods/`;
 3. Launch the game. Model files go into the instance's `config/ysmu/custom/` directory.
+
+**Server side / clients without the mod**: with the same jar in the server's `mods/`, a client that does
+**not** have this mod can join. The server no longer requires the mod on the other side during the
+handshake (`@NetworkCheckHandler`), and for a client that never registered the channel Forge hands the
+mod's packets to vanilla, which ignores unknown channels silently — so those players simply see the
+vanilla look. Clients running an older version of the mod are unaffected as well: the protocol gains no
+new message and no send condition changed.
 
 ### 7. Build notes (important)
 
@@ -421,6 +489,12 @@ perfectly and then fails at runtime with `NoSuchMethodError`. The script therefo
 `RemapTool check` after compiling, rewrites whatever is still MCP-shaped according to `srg-map.txt`,
 and **fails the build if anything remains**.
 
+Recompiling `YesSteveModel` (the `@Mod` class), or anything else referring to Forge types, also needs
+**compile-only** Forge stubs (`tools/build/stubs/net/minecraftforge/**`). The packaging step strips them
+from the jar and fails the build if any survives — a stub that reaches the jar shadows the real Forge
+class (the stub `NetworkRegistry.newSimpleChannel()` returns `null`, and `PacketHandler` initialises its
+channel from exactly that call, so shipping one would crash on load).
+
 See `tools/build/README.md` for the details, what each file is for, and the known limits.
 
 Dependencies:
@@ -433,6 +507,27 @@ net.burningtnt.webp (SimpleWEBP)    // vendored source: pure-Java WebP (VP8L) de
 
 ### 8. Changes in this branch
 
+- **Native support for the 1.2.0 (`spec 2`) folder layout** (`FolderFormat`): the layout is recognised
+  by `ysm.json`, content is read from `models/` / `animations/` / `textures/`, and the manifest metadata
+  (name, authors, scales, `extra_animation_names`) is merged into the geometry `description` **in
+  memory**. Only the flat 1.1.4 layout used to be recognised, so such models never reached the model
+  list. The texture map is now **order-preserving** and the texture named by
+  `files.player.texture[0].uv` comes first — `ServerModelInfo.getTexture()` returns the first entry, and
+  that order used to be HashMap order, so a model shipping both `skin.png` and `texture.png` rendered
+  with the wrong image over most of its surface (1.0.1 fixed this for `YsmFormat` / `EncryptTools`, but
+  missed `FolderFormat`)
+- **Fix for the `preInit` crash caused by a nested directory** (`FolderFormat`): the scan reads every
+  directory through its own path and derives the model id from its path relative to `custom/`. The old
+  code rebuilt the path from the directory name, which threw
+  `IllegalArgumentException: Parameter 'directory' is not a directory` for a directory one level deeper
+- New `LocalModelLoader`: a server sync clears the client registries, and this re-registers the models
+  under `config/ysmu/custom/` afterwards (an id the server has already sent wins), so they stay usable
+  and visible in the model list
+- `YesSteveModel` gained a `@NetworkCheckHandler`, replacing Forge's default network checker, so
+  **clients that do not have the mod can join**; no new message and no changed send condition, so older
+  clients are unaffected
+- Build: `RemapTool` rewrites only the mappings a class actually contains; compile-only Forge stubs were
+  added; packaging strips `net/minecraftforge/**` stubs and fails the build if any survives
 - **Parse-time normalisation of model-embedded animation controllers** (`YsmV3Parser`): a new
   `STANDARD_ANIMATIONS` constant plus eight private methods — `normaliseAnimationAliases()`,
   `collectControllerAliases()`, `firstAnimationOf()`, `mentionsControllerFlag()`, `isNegated()`,
@@ -523,6 +618,18 @@ What was checked:
   animation is re-solved on the next frame. All passed.
 - **On real hardware**: with an OptiFine shader enabled the head now holds its correct pose in game
   (it used to sink into the chest), and behaviour with shaders off is unchanged.
+- **Native 1.2.0 folder loading, checked through the mod's own code path (not in game)**: a copy of
+  `oralkingwinefox` was read directly with `FolderFormat.listModelIds()` / `getModelData()`, giving
+  `listModelIds = [oralkingwinefox]`, `model keys = [main, arm]`, `animation keys = [extra, main, arm]`,
+  **`texture order = [skin.png, texture.png]`** (the first entry is the one that gets selected;
+  `skin.png` is the real 244×244 skin and its 21385 bytes match the file), `has extra_info = true`,
+  `ysm_height_scale = 0.7`, `ysm_width_scale = 0.7` and
+  `extra_animation_names = […, "蹲", "注意时间并没有停止", "看股票", "死"]`
+- **Status of the no-client-mod change**: `@NetworkCheckHandler` is confirmed to be a RuntimeVisible
+  annotation on the method, `checkRemote(Map, Side)` compiles to `iconst_1; ireturn` (unconditional
+  acceptance), and the jar no longer carries message id 11 that an earlier experiment added — the
+  protocol matches 1.0.2 byte for byte. **In-game confirmation that a client without the mod can join
+  is still outstanding.**
 
 Legacy v1/v2 files raise an explicit "not a v3 file" error and are handled by the pre-existing
 `YesModelUtils` branch, unchanged.
