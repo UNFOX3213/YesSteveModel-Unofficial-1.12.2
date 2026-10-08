@@ -284,9 +284,9 @@ net.burningtnt.webp (SimpleWEBP)    // 源码内置：纯 Java WebP(VP8L) 解码
   **`texture order = [skin.png, texture.png]`**（第一个即被选中的主贴图；`skin.png` 是 244×244 的
   真皮肤，读出的字节数 21385 与文件一致）、`has extra_info = true`、`ysm_height_scale = 0.7`、
   `ysm_width_scale = 0.7`、`extra_animation_names = […, "蹲", "注意时间并没有停止", "看股票", "死"]`
-- **免客户端进服的验证状态**：已确认 `@NetworkCheckHandler` 是 RuntimeVisible 注解且挂在方法上、
-  `checkRemote(Map, Side)` 的字节码为 `iconst_1; ireturn`（无条件放行），并且包内不再含此前实验中
-  新增的 11 号消息（协议与 1.0.2 一致）。**尚未实机确认**没装模组的客户端能成功进服。
+- **免客户端进服（已实机验证）**：没装本模组的客户端**可以正常进服**。另外确认了
+  `@NetworkCheckHandler` 是 RuntimeVisible 注解且挂在方法上、`checkRemote(Map, Side)` 的字节码为
+  `iconst_1; ireturn`（无条件放行），并且包内不再含此前实验中新增的 11 号消息（协议与 1.0.2 一致）。
 
 旧的 v1/v2 文件会抛出明确的「不是 v3 文件」异常，并由 `YesModelUtils` 的原有分支处理，行为不变。
 
@@ -625,11 +625,11 @@ What was checked:
   `skin.png` is the real 244×244 skin and its 21385 bytes match the file), `has extra_info = true`,
   `ysm_height_scale = 0.7`, `ysm_width_scale = 0.7` and
   `extra_animation_names = […, "蹲", "注意时间并没有停止", "看股票", "死"]`
-- **Status of the no-client-mod change**: `@NetworkCheckHandler` is confirmed to be a RuntimeVisible
-  annotation on the method, `checkRemote(Map, Side)` compiles to `iconst_1; ireturn` (unconditional
-  acceptance), and the jar no longer carries message id 11 that an earlier experiment added — the
-  protocol matches 1.0.2 byte for byte. **In-game confirmation that a client without the mod can join
-  is still outstanding.**
+- **No-client-mod change, confirmed in game**: a client that does **not** have this mod can join the
+  server normally. Also checked: `@NetworkCheckHandler` is a RuntimeVisible annotation on the method,
+  `checkRemote(Map, Side)` compiles to `iconst_1; ireturn` (unconditional acceptance), and the jar no
+  longer carries message id 11 that an earlier experiment added — the protocol matches 1.0.2 byte for
+  byte.
 
 Legacy v1/v2 files raise an explicit "not a v3 file" error and are handled by the pre-existing
 `YesModelUtils` branch, unchanged.

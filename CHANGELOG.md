@@ -3,6 +3,26 @@
 All notable changes to this branch are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.4] - 2026-10-08
+
+### Fixed
+
+- **Models carrying `anti_parse_dummy_*` bones could not be loaded at all.** `YsmV3Parser.parseModels`
+  reads five per-bone flags and asserted that the first four are `0` - a rule inferred from the models
+  available when the parser was written. Newer exports append empty helper bones named
+  `anti_parse_dummy_NN`, which carry no geometry and exist to trip up third-party parsers, and those set
+  the first flag to `1`. The assertion therefore rejected the whole model with
+  `bone flag 1: expected 0 but got 1` even though its geometry was intact. None of the five flags gates
+  any extra data and the mod never reads them, so they are now consumed and ignored. Verified on the
+  three models that reproduced it - `jkkanami.ysm`, `tsukivelpro.ysm` and `xitong.ysm`, carrying 45 / 135
+  / 45 such bones with a `[1,0,0,0,0]` pattern on every one - all of which now decode completely, and by
+  a sweep of **906** model files that still parses the same **735** v3 files as before.
+
+### Changed
+
+- README, both languages: the no-client-mod change is now recorded as **confirmed in game** - a client
+  that does not have the mod can join a server that runs it.
+
 ## [1.0.3] - 2026-10-03
 
 ### Added

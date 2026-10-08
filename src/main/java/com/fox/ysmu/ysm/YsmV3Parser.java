@@ -1301,11 +1301,18 @@ public final class YsmV3Parser {
             }
 
             bone.name = r.readString();
-            r.expectVarint(0, "bone flag 1");
-            r.expectVarint(0, "bone flag 2");
-            r.expectVarint(0, "bone flag 3");
-            r.expectVarint(0, "bone flag 4");
-            r.readVarint(); // observed to be 1
+            // Five per-bone flags. A normal bone carries 0,0,0,0,1; newer models append
+            // "anti_parse_dummy_NN" bones -- empty helper bones meant to trip up third-party
+            // parsers, always with no geometry -- and those set the first flag to 1. None of the
+            // five gates any extra data, and the mod never reads them, so they are consumed and
+            // ignored. Asserting 0 here rejected the entire model: jkkanami.ysm, tsukivelpro.ysm
+            // and xitong.ysm all failed with "bone flag 1: expected 0 but got 1" until this was
+            // relaxed, and all three decode completely afterwards.
+            r.readVarint(); // flag 1: 1 on anti_parse_dummy_* bones
+            r.readVarint(); // flag 2
+            r.readVarint(); // flag 3
+            r.readVarint(); // flag 4
+            r.readVarint(); // flag 5: observed to be 1
             bone.pivot = r.readVector3D();
             bone.rotation = r.readVector3D();
             bones.add(bone);
